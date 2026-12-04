@@ -3,6 +3,7 @@
 $script:_aiupOptions = @(
   '-h', '--help',
   '-v', '--version',
+  '--self-update',
   '-l', '--list',
   '-c', '--check',
   '-C', '--clean', '--debloat',

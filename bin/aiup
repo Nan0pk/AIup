@@ -7,7 +7,8 @@
 
 set -uo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
+ORIGINAL_ARGS=("$@")
 
 # Detect Operating System & Architecture (preserve Windows $env:OS for child processes)
 HOST_OS="$(uname -s)"
@@ -109,6 +110,7 @@ declare -a REPORT_DETAILS=()
 declare -a REPORT_DURATIONS=()
 
 DRY_RUN=0          # 1 for -c/--check
+SELF_ONLY=0
 LIST_ONLY=0        # 1 for -l/--list
 FILTER_TYPE="all"  # "all", "cli", "desktop", "clean"
 OUTPUT_FORMAT="text" # "text", "json"
@@ -320,6 +322,7 @@ usage() {
   echo -e "    ${CYAN}-h, --help${RESET}            Show this documentation"
   echo -e "    ${CYAN}-v, --version${RESET}         Show version number"
   echo -e "    ${CYAN}-l, --list${RESET}            List detected CLI and Desktop AI apps & versions"
+  echo -e "    ${CYAN}--self-update${RESET}         Update AIup only"
   echo -e "    ${CYAN}-c, --check${RESET}           Non-mutating check for available updates/debloat"
   echo -e "    ${CYAN}-C, --clean${RESET}           Run housekeeping, cache purge & debloat scope only"
   echo -e "    ${CYAN}--no-clean${RESET}            Skip post-update housekeeping and cache debloat"
@@ -372,6 +375,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     -l|--list)
       LIST_ONLY=1
+      shift
+      ;;
+    --self-update)
+      SELF_ONLY=1
       shift
       ;;
     -c|--check)
@@ -438,6 +445,12 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ $SELF_ONLY -eq 1 && ( $DRY_RUN -eq 1 || $LIST_ONLY -eq 1 || "$FILTER_TYPE" != "all" ||
+    ${#ONLY_TARGETS[@]} -gt 0 || ${#SKIP_TARGETS[@]} -gt 0 ) ]]; then
+  printf '%s\n' 'aiup: --self-update cannot be combined with check, inventory, or target filters.' >&2
+  exit 2
+fi
 
 # Derive normalized mode label for UI/JSON
 if [[ $LIST_ONLY -eq 1 ]]; then
@@ -560,26 +573,72 @@ log_card_end() {
   echo -e "  ${DIM}└──${RESET} ${badge} ${detail} ${GRAY}[${dur}]${RESET}\n"
 }
 
-# Drains stdin completely so upstream never receives SIGPIPE under pipefail
+# Drain the full stream even when only a few lines are printed.
 stream_progress() {
-  local max_lines="${1:-6}"
-  local count=0
-  local esc_strip=$'s/\x1B\\[[0-9;?]*[a-zA-Z]//g'
-  while IFS= read -r line; do
-    if [[ "$OUTPUT_FORMAT" == "json" ]] || [[ $count -ge $max_lines ]]; then
+  local max_lines="${1:-6}" capture="${2:-}" count=0
+  local line width=74 frame=0 live=0 tick="" last_tick="" drawn=0 tail_width
+  local -a spinner=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+  local esc_strip=$'s/\x1B\\[[0-?]*[ -/]*[@-~]//g'
+  if [[ "$OUTPUT_FORMAT" != "json" && -t 1 && "${TERM:-dumb}" != "dumb" ]]; then
+    live=1
+    width="$(tput cols 2>/dev/null || printf '80')"
+    [[ "$width" =~ ^[0-9]+$ ]] || width=80
+    # Leave room for the prefix and avoid wrapping wide characters.
+    width=$(( (width - 10) / 2 ))
+    (( width >= 8 )) || live=0
+  fi
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$capture" == "capture" ]] && printf '%s\n' "$line" >&3
+    if [[ "$OUTPUT_FORMAT" == "json" ]] || (( !live && count >= max_lines )); then
       continue
     fi
-    line="$(printf '%s' "$line" | tr '\r' '\n' | tail -n 1 | sed -E "$esc_strip" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-    [[ -z "$line" ]] && continue
-    if [[ "$line" =~ ^[═─━_=-]{3,}$ ]] || [[ "$line" =~ ^[█░▒◒◐◓◑\\|/-]+$ ]]; then
-      continue
+    if (( live )) && [[ -n "${EPOCHREALTIME:-}" ]]; then
+      tick="${EPOCHREALTIME:0:${#EPOCHREALTIME}-5}"
+      [[ "$tick" == "$last_tick" ]] && continue
     fi
-    if [[ ${#line} -gt 74 ]]; then
-      line="${line:0:71}..."
+    line="$(printf '%s\n' "$line" | sed -E "$esc_strip; s/[[:cntrl:]]//g; s/^[[:space:]]*//; s/[[:space:]]*$//")"
+    [[ -z "$line" || "$line" =~ ^[═─━_=-]{3,}$ || "$line" =~ ^[█░▒◒◐◓◑\\|/-]+$ ]] && continue
+    if (( ${#line} > width )); then
+      tail_width=$(( (width - 1) * 2 / 3 ))
+      line="${line:0:width-tail_width-1}…${line: -tail_width}"
     fi
-    echo -e "  ${DIM}│${RESET}   ${GRAY}↳${RESET} ${DIM}${line}${RESET}"
-    ((count++)) || true
-  done
+    if (( live )); then
+      printf '\r\033[2K%b  │   %s %s%b' "${DIM:-}" "${spinner[frame]}" "$line" "${RESET:-}"
+      frame=$(( (frame + 1) % ${#spinner[@]} ))
+      last_tick="$tick"
+      drawn=1
+    else
+      printf '%b  │   ↳ %s%b\n' "${DIM:-}" "$line" "${RESET:-}"
+      ((count++)) || true
+    fi
+  done < <(
+    if (( live )) && command -v stdbuf &>/dev/null; then
+      stdbuf -o0 tr '\r' '\n'
+    elif (( live )) && [[ -n "${PYTHON_CMD[0]:-}" ]]; then
+      "${PYTHON_CMD[@]}" -u -c '
+import os, sys
+while True:
+    chunk = os.read(0, 4096)
+    if not chunk:
+        break
+    sys.stdout.buffer.write(chunk.replace(b"\r", b"\n"))
+'
+    else
+      tr '\r' '\n'
+    fi
+  )
+  if (( drawn )); then
+    printf '\r\033[2K'
+  fi
+  return 0
+}
+
+# Preserve the full output for status detection while showing live progress.
+capture_progress() {
+  local limit="$1"
+  shift
+  "$@" 2>&1 | stream_progress "$limit" capture 3>&1 1>&4
 }
 
 is_version_gt() {
@@ -816,7 +875,7 @@ run_privileged() {
       return $?
     fi
     if [[ $NO_SUDO -eq 1 || "${CI:-}" == "true" || "${AIUP_NONINTERACTIVE:-}" == "1" ]]; then
-      return 2
+      return 125
     fi
     "$@"
     return $?
@@ -829,7 +888,7 @@ run_privileged() {
   fi
 
   if [[ $NO_SUDO -eq 1 || "${CI:-}" == "true" || "${DEBIAN_FRONTEND:-}" == "noninteractive" || "${AIUP_NONINTERACTIVE:-}" == "1" ]]; then
-    return 2
+    return 125
   fi
 
   if [[ -t 0 ]]; then
@@ -839,7 +898,7 @@ run_privileged() {
       sudo "$@"
       return $?
     fi
-    return 1
+    return 125
   fi
 
   if [[ (-n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}") ]] && command -v pkexec &>/dev/null; then
@@ -848,7 +907,7 @@ run_privileged() {
     return $?
   fi
 
-  return 2
+  return 125
 }
 
 preauth_sudo_if_safe() {
@@ -1590,8 +1649,7 @@ run_self_updater_cli() {
   fi
 
   log_step "$step_msg"
-  output="$("$bin" "$subcmd" 2>&1 | strip_cr)" || rc=$?
-  printf '%s\n' "$output" | stream_progress 4
+  { output="$(capture_progress 4 "$bin" "$subcmd")" || rc=$?; } 4>&1
   post_v="$(get_version "$id")"
   dur="$(elapsed_since "$t_start")"
 
@@ -1651,7 +1709,7 @@ run_winget_app() {
       return 0
     fi
     log_step "Upgrading ${pkg_id} via winget..."
-    winget.exe upgrade --exact --id "$pkg_id" --silent --accept-package-agreements --accept-source-agreements --disable-interactivity < /dev/null 2>&1 | strip_cr | stream_progress 5 || upg_rc=$?
+    winget.exe upgrade --exact --id "$pkg_id" --silent --accept-package-agreements --accept-source-agreements --disable-interactivity < /dev/null 2>&1 | stream_progress 5 || upg_rc=$?
     post_v="$(get_version "$id")"
     [[ "$post_v" == "not installed" || -z "$post_v" ]] && post_v="$avail_v"
     dur="$(elapsed_since "$t_start")"
@@ -1670,7 +1728,7 @@ run_winget_app() {
   return 0
 }
 
-# Shared helper for GitHub latest release check (read-only alert or optional verification)
+# Report a newer release for install channels without an automated updater.
 check_github_release_status() {
   local id="$1"
   local scope="$2"
@@ -1687,9 +1745,13 @@ check_github_release_status() {
     log_card_end "SKIPPED" "GitHub check unavailable (local v${curr_v#v})" "$dur"
     record_result "$id" "$scope" "SKIPPED" "Check failed" "$dur"
   elif is_version_gt "$latest_tag" "$curr_v"; then
-    log_step "New release available: v${latest_tag} (manual download)"
-    log_card_end "UPDATE AVAIL" "v${curr_v#v} → v${latest_tag} (manual)" "$dur"
-    record_result "$id" "$scope" "UPDATE AVAIL" "v${latest_tag} (manual)" "$dur"
+    if [[ $DRY_RUN -eq 1 ]]; then
+      log_card_end "UPDATE AVAIL" "v${curr_v#v} → v${latest_tag}" "$dur"
+      record_result "$id" "$scope" "UPDATE AVAIL" "v${latest_tag}" "$dur"
+    else
+      log_card_end "SKIPPED" "v${latest_tag}: no automated updater for this install channel" "$dur"
+      record_result "$id" "$scope" "SKIPPED" "v${latest_tag}: unsupported install channel" "$dur"
+    fi
   else
     log_card_end "UP TO DATE" "Version v${curr_v#v} is current" "$dur"
     record_result "$id" "$scope" "UP TO DATE" "v${curr_v#v}" "$dur"
@@ -1702,7 +1764,7 @@ run_linux_pkg_upgrade() {
   local pkg_name="$2"
   local curr_v="$3"
   local t_start="$4"
-  local dur avail_v="" upg_rc=0
+  local scope="${5:-DESKTOP}" dur avail_v="" upg_rc=0
 
   if [[ "$PKG_MGR" == "dnf" ]]; then
     log_step "Checking DNF repository for ${pkg_name}..."
@@ -1714,29 +1776,29 @@ run_linux_pkg_upgrade() {
       if [[ $DRY_RUN -eq 1 ]]; then
         dur="$(elapsed_since "$t_start")"
         log_card_end "UPDATE AVAIL" "${curr_v} → ${avail_v:-latest}" "$dur"
-        record_result "$id" "DESKTOP" "UPDATE AVAIL" "${avail_v:-latest}" "$dur"
+        record_result "$id" "$scope" "UPDATE AVAIL" "${avail_v:-latest}" "$dur"
       else
         run_privileged "${pkg_name} DNF upgrade" dnf upgrade -y "$pkg_name" 2>&1 | stream_progress 4 || upg_rc=$?
         dur="$(elapsed_since "$t_start")"
         if [[ $upg_rc -eq 0 ]]; then
           log_card_end "UPDATED" "Upgraded via DNF (${avail_v:-latest})" "$dur"
-          record_result "$id" "DESKTOP" "UPDATED" "${avail_v:-Upgraded}" "$dur"
-        elif [[ $upg_rc -eq 1 || $upg_rc -eq 2 ]]; then
-          log_card_end "UPDATE AVAIL" "Auth skipped; run: sudo dnf upgrade -y ${pkg_name}" "$dur"
-          record_result "$id" "DESKTOP" "UPDATE AVAIL" "sudo dnf upgrade" "$dur"
+          record_result "$id" "$scope" "UPDATED" "${avail_v:-Upgraded}" "$dur"
+        elif [[ $upg_rc -eq 125 ]]; then
+          log_card_end "SKIPPED" "Update blocked by authorization; run: sudo dnf upgrade -y ${pkg_name}" "$dur"
+          record_result "$id" "$scope" "SKIPPED" "sudo dnf upgrade" "$dur"
         else
           log_card_end "FAILED" "DNF upgrade exited ${upg_rc}" "$dur"
-          record_result "$id" "DESKTOP" "FAILED" "DNF error (${upg_rc})" "$dur"
+          record_result "$id" "$scope" "FAILED" "DNF error (${upg_rc})" "$dur"
         fi
       fi
     elif [[ $dnf_rc -ne 0 ]]; then
       dur="$(elapsed_since "$t_start")"
       log_card_end "FAILED" "DNF check-update exited ${dnf_rc}" "$dur"
-      record_result "$id" "DESKTOP" "FAILED" "DNF check error" "$dur"
+      record_result "$id" "$scope" "FAILED" "DNF check error" "$dur"
     else
       dur="$(elapsed_since "$t_start")"
       log_card_end "UP TO DATE" "Version ${curr_v} is current" "$dur"
-      record_result "$id" "DESKTOP" "UP TO DATE" "v${curr_v#v}" "$dur"
+      record_result "$id" "$scope" "UP TO DATE" "v${curr_v#v}" "$dur"
     fi
   elif [[ "$PKG_MGR" == "apt" ]]; then
     log_step "Checking APT policy for ${pkg_name}..."
@@ -1746,30 +1808,30 @@ run_linux_pkg_upgrade() {
       if [[ $DRY_RUN -eq 1 ]]; then
         dur="$(elapsed_since "$t_start")"
         log_card_end "UPDATE AVAIL" "${curr_v} → ${apt_cand}" "$dur"
-        record_result "$id" "DESKTOP" "UPDATE AVAIL" "${apt_cand}" "$dur"
+        record_result "$id" "$scope" "UPDATE AVAIL" "${apt_cand}" "$dur"
       else
         run_privileged "${pkg_name} APT upgrade" apt-get install -y --only-upgrade "$pkg_name" 2>&1 | stream_progress 4 || upg_rc=$?
         dur="$(elapsed_since "$t_start")"
         if [[ $upg_rc -eq 0 ]]; then
           log_card_end "UPDATED" "Upgraded via APT (${apt_cand})" "$dur"
-          record_result "$id" "DESKTOP" "UPDATED" "${apt_cand}" "$dur"
-        elif [[ $upg_rc -eq 1 || $upg_rc -eq 2 ]]; then
-          log_card_end "UPDATE AVAIL" "Auth skipped; run: sudo apt-get install --only-upgrade ${pkg_name}" "$dur"
-          record_result "$id" "DESKTOP" "UPDATE AVAIL" "sudo apt upgrade" "$dur"
+          record_result "$id" "$scope" "UPDATED" "${apt_cand}" "$dur"
+        elif [[ $upg_rc -eq 125 ]]; then
+          log_card_end "SKIPPED" "Update blocked by authorization; run: sudo apt-get install --only-upgrade ${pkg_name}" "$dur"
+          record_result "$id" "$scope" "SKIPPED" "sudo apt upgrade" "$dur"
         else
           log_card_end "FAILED" "APT upgrade exited ${upg_rc}" "$dur"
-          record_result "$id" "DESKTOP" "FAILED" "APT error (${upg_rc})" "$dur"
+          record_result "$id" "$scope" "FAILED" "APT error (${upg_rc})" "$dur"
         fi
       fi
     else
       dur="$(elapsed_since "$t_start")"
       log_card_end "UP TO DATE" "Version ${curr_v} is current" "$dur"
-      record_result "$id" "DESKTOP" "UP TO DATE" "v${curr_v#v}" "$dur"
+      record_result "$id" "$scope" "UP TO DATE" "v${curr_v#v}" "$dur"
     fi
   else
     dur="$(elapsed_since "$t_start")"
     log_card_end "SKIPPED" "v${curr_v} (no supported repo mgr)" "$dur"
-    record_result "$id" "DESKTOP" "SKIPPED" "Unsupported pkg" "$dur"
+    record_result "$id" "$scope" "SKIPPED" "Unsupported pkg" "$dur"
   fi
 }
 
@@ -1829,11 +1891,10 @@ sync_git_desktop_repo() {
   fi
 
   log_step "Pulling latest commits from ${upstream_ref}..."
-  git_out=$(git -C "$repo_dir" pull --ff-only "$remote_name" "$branch_name" 2>&1) || pull_rc=$?
+  { git_out="$(capture_progress 3 git -C "$repo_dir" pull --ff-only --progress "$remote_name" "$branch_name")" || pull_rc=$?; } 4>&1
 
   if [[ $pull_rc -ne 0 ]]; then
     log_step "Git pull failed (non-fast-forward or network error)"
-    printf '%s\n' "$git_out" | stream_progress 3
     if [[ $stashed -eq 1 ]]; then
       git -C "$repo_dir" stash pop &>/dev/null || log_step "Note: stashed edits kept in 'git stash list'"
     fi
@@ -1873,6 +1934,71 @@ sync_git_desktop_repo() {
   fi
 }
 
+self_update_aiup() {
+  [[ "$MODE_LABEL" == "update" ]] || return 0
+  if [[ -n "${AIUP_SELF_UPDATED_FROM:-}" ]]; then
+    record_result "aiup" "CLI" "UPDATED" "v$AIUP_SELF_UPDATED_FROM → v$VERSION" "${AIUP_SELF_UPDATE_DURATION:-0.0s}"
+    unset AIUP_SELF_UPDATED_FROM AIUP_SELF_UPDATE_DURATION
+    return 0
+  fi
+  local source_dir installed staged latest dur start
+  source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || return 0
+  installed="$source_dir/${BASH_SOURCE[0]##*/}"
+  if [[ "$installed" == "$source_dir/uai" && -L "$installed" && "$installed" -ef "$source_dir/aiup" ]]; then
+    installed="$source_dir/aiup"
+  fi
+  # The installers manage regular files here. A symlink may point at a checkout.
+  if [[ "$source_dir" != "$HOME/.local/bin" ||
+     ! ( "$installed" == */aiup || "$installed" == */uai ) ||
+     ! -f "$installed" || -L "$installed" || ! -O "$installed" ]]; then
+    if [[ $SELF_ONLY -eq 1 ]]; then
+      log_card_end "FAILED" "Self-update requires an installer-managed copy in ~/.local/bin" "0.0s"
+      record_result "aiup" "CLI" "FAILED" "Install with the project installer" "0.0s"
+    fi
+    return 0
+  fi
+  if ! command -v curl &>/dev/null || (( ${#PYTHON_CMD[@]} == 0 )); then
+    log_card_end "FAILED" "Self-update requires curl and Python" "0.0s"
+    record_result "aiup" "CLI" "FAILED" "Missing curl or Python" "0.0s"
+    return 0
+  fi
+
+  start="$(now_ns)"
+  log_card_start "AIup self-update" "cli"
+  log_step "Checking the official AIup channel..."
+  staged="$(mktemp "$source_dir/.aiup-update.XXXXXXXX")" || staged=""
+  if [[ -n "$staged" ]] &&
+      curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 15 \
+        -o "$staged" 'https://raw.githubusercontent.com/Nan0pk/AIup/main/bin/aiup' 2>/dev/null &&
+      [[ "$(head -n 1 "$staged")" == '#!/usr/bin/env bash' ]] &&
+      latest="$(sed -nE 's/^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$staged")" &&
+      [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && bash -n "$staged" 2>/dev/null; then
+    if is_version_gt "$latest" "$VERSION"; then
+      if chmod 755 "$staged" && mv -f "$staged" "$installed"; then
+        dur="$(elapsed_since "$start")"
+        log_card_end "UPDATED" "v$VERSION → v$latest" "$dur"
+        if [[ $SELF_ONLY -eq 1 ]]; then
+          VERSION="$latest"
+          record_result "aiup" "CLI" "UPDATED" "v$latest" "$dur"
+          return 0
+        fi
+        AIUP_SELF_UPDATED_FROM="$VERSION" AIUP_SELF_UPDATE_DURATION="$dur" exec "$installed" "${ORIGINAL_ARGS[@]}"
+      fi
+    else
+      rm -f "$staged"
+      dur="$(elapsed_since "$start")"
+      log_card_end "UP TO DATE" "v$VERSION" "$dur"
+      record_result "aiup" "CLI" "UP TO DATE" "v$VERSION" "$dur"
+      return 0
+    fi
+  fi
+
+  [[ -z "$staged" ]] || rm -f "$staged"
+  dur="$(elapsed_since "$start")"
+  log_card_end "FAILED" "Self-update failed; continuing with v$VERSION" "$dur"
+  record_result "aiup" "CLI" "FAILED" "Self-update failed" "$dur"
+}
+
 # ==============================================================================
 # MAIN EXECUTION
 # ==============================================================================
@@ -1880,7 +2006,13 @@ if [[ $LIST_ONLY -eq 1 ]]; then
   list_harnesses
 fi
 
-if [[ "$OUTPUT_FORMAT" != "json" ]]; then
+self_update_aiup
+if [[ $SELF_ONLY -eq 1 ]]; then
+  FILTER_TYPE="self"
+  MODE_LABEL="self-update"
+fi
+
+if [[ $SELF_ONLY -eq 0 && "$OUTPUT_FORMAT" != "json" ]]; then
   echo -e "\n${BOLD}${CYAN}╭──────────────────────────────────────────────────────────────╮${RESET}"
   if [[ "$MODE_LABEL" == "check" ]]; then
     banner_txt="🔍 [CHECK MODE] Non-mutating scan (${FILTER_TYPE})..."
@@ -1895,7 +2027,7 @@ if [[ "$OUTPUT_FORMAT" != "json" ]]; then
   echo -e "${BOLD}${CYAN}╰──────────────────────────────────────────────────────────────╯${RESET}\n"
 fi
 
-preauth_sudo_if_safe || true
+[[ $SELF_ONLY -eq 0 ]] && preauth_sudo_if_safe || true
 
 # ==============================================================================
 # SECTION 1: CLI HARNESSES & AGENTS
@@ -1933,8 +2065,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
       fi
     else
       log_step "Updating Hermes dependencies and core engine..."
-      rc=0; output=$("$hermes_bin" update --yes --no-gateway-restart 2>&1 | strip_cr) || rc=$?
-      printf '%s\n' "$output" | stream_progress 4
+      rc=0; { output="$(capture_progress 4 "$hermes_bin" update --yes --no-gateway-restart)" || rc=$?; } 4>&1
       dur="$(elapsed_since "$t_start")"
       if printf '%s\n' "$output" | grep -qi "already up to date"; then
         log_card_end "UP TO DATE" "Already up to date" "$dur"
@@ -1980,8 +2111,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
       fi
     else
       log_step "Upgrading installed uv tools..."
-      rc=0; output=$("$uv_bin" tool upgrade --all 2>&1 | strip_cr) || rc=$?
-      printf '%s\n' "$output" | stream_progress 4
+      rc=0; { output="$(capture_progress 4 "$uv_bin" tool upgrade --all)" || rc=$?; } 4>&1
       dur="$(elapsed_since "$t_start")"
       if [[ $rc -ne 0 ]]; then
         log_card_end "FAILED" "uv tool upgrade exited ${rc}" "$dur"
@@ -2038,7 +2168,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
     else
       log_step "Upgrading ${#pip_upgradable_names[@]} pip AI package(s)..."
       pip_rc=0
-      run_py -m pip install --upgrade "${pip_upgradable_names[@]}" 2>&1 | strip_cr | stream_progress 4 || pip_rc=$?
+      run_py -m pip install --upgrade "${pip_upgradable_names[@]}" 2>&1 | stream_progress 4 || pip_rc=$?
       dur="$(elapsed_since "$t_start")"
       if [[ $pip_rc -eq 0 ]]; then
         log_card_end "UPDATED" "Upgraded ${#pip_upgradable_names[@]} package(s)" "$dur"
@@ -2097,7 +2227,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
       for target in "${npm_upgradable[@]}"; do
         log_step "Installing ${target}..."
         NPM_DID_UPDATE=1
-        if npm install -g "$target" 2>&1 | strip_cr | stream_progress 3; then
+        if npm install -g "$target" 2>&1 | stream_progress 3; then
           ((npm_updated_count++)) || true
         else
           ((npm_fail_count++)) || true
@@ -2134,15 +2264,23 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
           log_card_end "UPDATE AVAIL" "Newer brew bottle available (local ${curr_v})" "$dur"
           record_result "ollama" "CLI" "UPDATE AVAIL" "brew outdated" "$dur"
         else
-          brew upgrade ollama 2>&1 | stream_progress 4
+          brew_rc=0
+          brew upgrade ollama 2>&1 | stream_progress 4 || brew_rc=$?
           dur="$(elapsed_since "$t_start")"
-          log_card_end "UPDATED" "Upgraded via Homebrew" "$dur"
-          record_result "ollama" "CLI" "UPDATED" "$(get_version ollama)" "$dur"
+          if [[ $brew_rc -eq 0 ]]; then
+            log_card_end "UPDATED" "Upgraded via Homebrew" "$dur"
+            record_result "ollama" "CLI" "UPDATED" "$(get_version ollama)" "$dur"
+          else
+            log_card_end "FAILED" "Homebrew upgrade exited $brew_rc" "$dur"
+            record_result "ollama" "CLI" "FAILED" "Homebrew exit $brew_rc" "$dur"
+          fi
         fi
       else
         log_card_end "UP TO DATE" "Version v${curr_v#v} is current" "$dur"
         record_result "ollama" "CLI" "UP TO DATE" "v${curr_v#v}" "$dur"
       fi
+    elif [[ $IS_LINUX -eq 1 ]] && get_linux_pkg_version ollama &>/dev/null; then
+      run_linux_pkg_upgrade "ollama" "ollama" "$(get_linux_pkg_version ollama)" "$t_start" "CLI"
     else
       check_github_release_status "ollama" "CLI" "ollama/ollama" "$curr_v" "$t_start"
     fi
@@ -2196,10 +2334,19 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
           log_card_end "SKIPPED" "Flatpak v${curr_v} (use flatpak update)" "$dur"
           record_result "chatgpt" "DESKTOP" "SKIPPED" "Flatpak v${curr_v}" "$dur"
         else
-          flatpak update -y com.openai.ChatGPT 2>&1 | stream_progress 4
+          flatpak_rc=0
+          { flatpak_out="$(capture_progress 4 flatpak update -y com.openai.ChatGPT)" || flatpak_rc=$?; } 4>&1
           dur="$(elapsed_since "$t_start")"
-          log_card_end "UPDATED" "Checked/updated Flatpak" "$dur"
-          record_result "chatgpt" "DESKTOP" "UPDATED" "$(get_version chatgpt)" "$dur"
+          if [[ $flatpak_rc -ne 0 ]]; then
+            log_card_end "FAILED" "Flatpak update exited $flatpak_rc" "$dur"
+            record_result "chatgpt" "DESKTOP" "FAILED" "Flatpak exit $flatpak_rc" "$dur"
+          elif [[ "$flatpak_out" == *"Nothing to do."* ]]; then
+            log_card_end "UP TO DATE" "Flatpak v$curr_v is current" "$dur"
+            record_result "chatgpt" "DESKTOP" "UP TO DATE" "$curr_v" "$dur"
+          else
+            log_card_end "UPDATED" "Updated via Flatpak" "$dur"
+            record_result "chatgpt" "DESKTOP" "UPDATED" "$(get_version chatgpt)" "$dur"
+          fi
         fi
       else
         run_linux_pkg_upgrade "chatgpt" "chatgpt" "$curr_v" "$t_start"
@@ -2425,9 +2572,9 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
                 if [[ $inst_rc -eq 0 ]]; then
                   log_card_end "UPDATED" "Installed v${latest_tag}" "$dur"
                   record_result "opencode-desktop" "DESKTOP" "UPDATED" "v${latest_tag}" "$dur"
-                elif [[ $inst_rc -eq 1 || $inst_rc -eq 2 ]]; then
+                elif [[ $inst_rc -eq 125 ]]; then
                   log_step "Privileged installation deferred"
-                  local cmd_hint="sudo rpm -U ${pkg_cache}"
+                  cmd_hint="sudo rpm -U ${pkg_cache}"
                   [[ "$linux_pkg_type" == "deb" ]] && cmd_hint="sudo dpkg -i ${pkg_cache}"
                   log_card_end "CACHED" "Run: ${cmd_hint}" "$dur"
                   record_result "opencode-desktop" "DESKTOP" "CACHED" "${linux_pkg_type^^} ready" "$dur"
@@ -2461,6 +2608,10 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       if [[ $wg_rc -eq 2 ]]; then
         check_github_release_status "aionui" "DESKTOP" "iOfficeAI/AionUi" "$curr_v" "$t_start"
       fi
+    elif [[ $IS_LINUX -eq 1 ]] && aion_pkg_version="$(get_linux_pkg_version aionui)"; then
+      run_linux_pkg_upgrade "aionui" "aionui" "$aion_pkg_version" "$t_start"
+    elif [[ $IS_LINUX -eq 1 ]] && aion_pkg_version="$(get_linux_pkg_version AionUi)"; then
+      run_linux_pkg_upgrade "aionui" "AionUi" "$aion_pkg_version" "$t_start"
     else
       check_github_release_status "aionui" "DESKTOP" "iOfficeAI/AionUi" "$curr_v" "$t_start"
     fi
@@ -2530,8 +2681,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
           log_card_end "SKIPPED" "v${curr_v} (gh extension lacks --check)" "$dur"
           record_result "copilot" "DESKTOP" "SKIPPED" "No --check" "$dur"
         else
-          rc=0; output=$(gh extension upgrade gh-copilot 2>&1) || rc=$?
-          printf '%s\n' "$output" | stream_progress 3
+          rc=0; { output="$(capture_progress 3 gh extension upgrade gh-copilot)" || rc=$?; } 4>&1
           dur="$(elapsed_since "$t_start")"
           if [[ $rc -ne 0 ]]; then
             log_card_end "FAILED" "gh extension upgrade exited ${rc}" "$dur"
@@ -3088,13 +3238,13 @@ summary_footer="  ${BOLD}Total:${RESET} ${#REPORT_NAMES[@]} items  │  ${GREEN}
 echo -e "${summary_footer}\n"
 
 # Desktop Notification (if in active GUI session)
-if [[ $IS_LINUX -eq 1 ]] && command -v notify-send &>/dev/null && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+if [[ $SELF_ONLY -eq 0 && $IS_LINUX -eq 1 ]] && command -v notify-send &>/dev/null && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
   notify_msg="${count_uptodate} Up-to-date, ${count_updated} Updated"
   [[ $count_cleaned -gt 0 ]] && notify_msg+=", ${count_cleaned} Cleaned"
   [[ $count_avail -gt 0 ]] && notify_msg+=", ${count_avail} Available"
   [[ $count_failed -gt 0 ]] && notify_msg+=", ${count_failed} Failed"
   notify-send -a "aiup" -i "dialog-information" "⚡ AIUP Sync Finished" "$notify_msg" 2>/dev/null || true
-elif [[ $IS_MACOS -eq 1 ]]; then
+elif [[ $SELF_ONLY -eq 0 && $IS_MACOS -eq 1 ]]; then
   osascript -e "display notification \"${count_uptodate} Up-to-date, ${count_updated} Updated, ${count_cleaned} Cleaned\" with title \"⚡ AIUP Sync Finished\"" 2>/dev/null || true
 elif [[ $IS_WINDOWS -eq 1 && -t 1 && "$MODE_LABEL" == "update" ]] && [[ "${CI:-}" != "true" && "${AIUP_NONINTERACTIVE:-}" != "1" ]]; then
   win_msg="${count_uptodate} Up-to-date, ${count_updated} Updated"

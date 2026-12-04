@@ -38,7 +38,7 @@ cur = data
 for part in sys.argv[1].split("."):
     if not part:
         continue
-    if isinstance(cur, list) and part.isdigit():
+    if isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
         cur = cur[int(part)]
     elif isinstance(cur, dict):
         cur = cur.get(part)
