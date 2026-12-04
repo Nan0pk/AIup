@@ -5,6 +5,7 @@ _aiup() {
 
   opts=(
     '(-h --help)'{-h,--help}'[Show help documentation]'
+    '--self-update[Update AIup only]'
     '(-v --version)'{-v,--version}'[Show version number]'
     '(-l --list)'{-l,--list}'[List detected AI apps and installed versions]'
     '(-c --check)'{-c,--check}'[Dry-run check for available updates]'

@@ -101,7 +101,7 @@ Installs `aiup` and `uai` into `~/.local/bin/` along with Bash and Zsh autocompl
 | **Python uv Tools** | `uv-tools` | Checks PyPI JSON under `-c`; runs `uv tool upgrade --all` in update mode |
 | **Python pip AI Tools** | `pip-ai` | Checks PyPI JSON for installed tracked AI tools (`graphifyy`, `headroom`, `honcho-ai`, `aider-chat`, `open-webui`, `llm`, `huggingface-hub`, `litellm`, `browser-use`, `mcp`, `pydantic-ai`, `claude-agent-sdk`, `openai-agents`, `crewai`, `smolagents`) and upgrades via `pip` |
 | **NPM AI Globals** | `npm-globals` | Checks `npm view <pkg> version`, upgrades outdated non-symlinked globals (`command-code`, `@qwen-code/qwen-code`, `cline`, `@google/gemini-cli`, `@github/copilot`, `@openai/codex`, `@anthropic-ai/claude-code`, `opencode-ai`, `@kilocode/cli`, `@mariozechner/pi-coding-agent`) |
-| **Ollama Runtime** | `ollama` | Checks `winget` (`Ollama.Ollama`) on Windows, Homebrew on macOS, or `ollama/ollama` GitHub releases on Linux |
+| **Ollama Runtime** | `ollama` | Checks `winget` (`Ollama.Ollama`) on Windows, Homebrew on macOS, or the installed DNF/APT package on Linux (standalone installs check GitHub) |
 | **LM Studio CLI** | `lms` | Inspects `lms` / LM Studio (`ElementLabs.LMStudio` via `winget` on Windows; self-managed on Linux) |
 
 ### ❖ Desktop AI Apps & Workspaces
@@ -109,7 +109,7 @@ Installs `aiup` and `uai` into `~/.local/bin/` along with Bash and Zsh autocompl
 | :--- | :--- | :--- |
 | **ChatGPT Desktop** | `chatgpt` | Windows: `winget` (`OpenAI.ChatGPT`) / Store MSIX • Linux: `dnf` / `apt` / Flatpak • macOS: `ChatGPT.app` |
 | **OpenCode Desktop** | `opencode-desktop` | Windows: `winget` or `latest.yml` + SHA-512 NSIS `/S` • Linux: SHA-512 verified `.rpm`, `.deb`, or `.AppImage` |
-| **AionUi Workspace** | `aionui` | Windows: `winget` (`iOfficeAI.AionUi`) or `app.asar` vs GitHub • Linux: `app.asar` / pkg vs `iOfficeAI/AionUi` releases |
+| **AionUi Workspace** | `aionui` | Windows: `winget` (`iOfficeAI.AionUi`) or `app.asar` vs GitHub • Linux: DNF/APT for installed packages, GitHub release check for standalone copies |
 | **Antigravity IDE** | `antigravity-desktop` | Inspects local `app.asar` or upgrades via `winget` / `dnf` / `apt` when package-managed |
 | **ZCode Desktop** | `zcode` | Windows: `winget` (`ZhipuAI.ZCode`) or `zai-org/ZCode` check • Linux: `dnf` / `apt` / `app.asar` / AppImage vs `zai-org/ZCode` |
 | **Microsoft Copilot** | `copilot` | Windows: `winget` (`Microsoft.365Copilot` / `Microsoft.Copilot`) & MSIX • Linux: `gh extension upgrade gh-copilot` |
@@ -151,6 +151,7 @@ aiup -c -C             # Dry-run housekeeping scan (safe regardless of flag orde
 aiup --no-clean
 
 # Sudo handling (Linux/macOS)
+aiup --self-update     # Update AIup only, then exit
 aiup -S                # Pre-authenticate sudo upfront (if safe) for unattended sync
 aiup --no-sudo         # Never prompt for elevation
 
@@ -162,6 +163,11 @@ aiup -o zcode,claude   # Run specific targets only
 aiup -s cowork-os      # Skip specific targets
 aiup --force-git       # Stash uncommitted git changes, pull/build, then pop stash
 ```
+
+Normal update runs check for a newer AIup version first and resume with the original arguments after installing it. The self-update applies to installer-managed copies in `~/.local/bin`. Inventory, check, and cleanup-only runs skip it. If the startup check fails, AIup still attempts the selected target updates and includes its own failure in the summary.
+
+Interactive updates show the latest progress emitted by the active updater on one rolling line. Redirected output shows a bounded preview, and `--json` prints only the result.
+
 
 ---
 
