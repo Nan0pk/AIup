@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="1.2.1"
+VERSION="1.2.2"
 ORIGINAL_ARGS=("$@")
 
 # Detect Operating System & Architecture (preserve Windows $env:OS for child processes)
@@ -576,41 +576,78 @@ log_card_end() {
 # Drain the full stream even when only a few lines are printed.
 stream_progress() {
   local max_lines="${1:-6}" capture="${2:-}" count=0
-  local line width=74 frame=0 live=0 tick="" last_tick="" drawn=0 tail_width
+  local line pending="" rc read_timeout=()
+  local width=74 columns=80 frame=0 live=0 tick="" last_tick="" drawn=0 tail_width
+  local started=$SECONDS last_output=$SECONDS records=0 last_line="" prefix preview
   local -a spinner=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
   local esc_strip=$'s/\x1B\\[[0-?]*[ -/]*[@-~]//g'
   if [[ "$OUTPUT_FORMAT" != "json" && -t 1 && "${TERM:-dumb}" != "dumb" ]]; then
     live=1
-    width="$(tput cols 2>/dev/null || printf '80')"
-    [[ "$width" =~ ^[0-9]+$ ]] || width=80
-    # Leave room for the prefix and avoid wrapping wide characters.
-    width=$(( (width - 10) / 2 ))
-    (( width >= 8 )) || live=0
+    columns="$(tput cols 2>/dev/null || printf '80')"
+    [[ "$columns" =~ ^[0-9]+$ ]] || columns=80
+    if (( columns < 32 )); then
+      live=0
+    elif [[ "$capture" != "may-prompt" ]]; then
+      read_timeout=(-t 1)
+    fi
   fi
 
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ "$capture" == "capture" ]] && printf '%s\n' "$line" >&3
-    if [[ "$OUTPUT_FORMAT" == "json" ]] || (( !live && count >= max_lines )); then
-      continue
+  while true; do
+    rc=0
+    IFS= read -r ${read_timeout[@]+"${read_timeout[@]}"} line || rc=$?
+    if (( rc > 128 )); then
+      # Bash can return a partial line on timeout. Join it to the next read.
+      pending+="$line"
+    else
+      line="$pending$line"
+      pending=""
+      [[ -z "$line" && $rc -ne 0 ]] && break
+      [[ "$capture" == "capture" ]] && printf '%s\n' "$line" >&3
+      if [[ "$OUTPUT_FORMAT" == "json" ]] || (( !live && count >= max_lines )); then
+        continue
+      fi
+      [[ -z "$line" ]] && continue
+      if (( live )); then
+        last_output=$SECONDS
+        ((records++)) || true
+        if [[ -n "${EPOCHREALTIME:-}" ]]; then
+          tick="${EPOCHREALTIME:0:${#EPOCHREALTIME}-5}"
+          [[ "$tick" == "$last_tick" ]] && continue
+        fi
+      fi
+      # ANSI byte ranges require bytewise collation regardless of the terminal locale.
+      line="$(printf '%s\n' "$line" | LC_ALL=C sed -E "$esc_strip; s/[[:cntrl:]]//g; s/^[[:space:]]*//; s/[[:space:]]*$//")"
+      [[ -z "$line" || "$line" =~ ^[═─━_=-]{3,}$ || "$line" =~ ^[█░▒◒◐◓◑\\|/-]+$ ]] && continue
+      last_line="$line"
     fi
-    if (( live )) && [[ -n "${EPOCHREALTIME:-}" ]]; then
-      tick="${EPOCHREALTIME:0:${#EPOCHREALTIME}-5}"
-      [[ "$tick" == "$last_tick" ]] && continue
+
+    if (( live )); then
+      prefix="  │   ${spinner[frame]} $((SECONDS - started))s"
+      if (( records > 0 )); then
+        prefix+=" · output $records"
+        if (( SECONDS - last_output >= 2 )); then
+          prefix+=" · quiet $((SECONDS - last_output))s"
+        fi
+      fi
+      preview="${last_line:-Waiting for output}"
+      width=$(( (columns - ${#prefix} - 4) / 2 ))
+    else
+      prefix="  │   ↳"
+      preview="$last_line"
     fi
-    # ANSI byte ranges require bytewise collation regardless of the terminal locale.
-    line="$(printf '%s\n' "$line" | LC_ALL=C sed -E "$esc_strip; s/[[:cntrl:]]//g; s/^[[:space:]]*//; s/[[:space:]]*$//")"
-    [[ -z "$line" || "$line" =~ ^[═─━_=-]{3,}$ || "$line" =~ ^[█░▒◒◐◓◑\\|/-]+$ ]] && continue
-    if (( ${#line} > width )); then
+    if (( width < 8 )); then
+      preview=""
+    elif (( ${#preview} > width )); then
       tail_width=$(( (width - 1) * 2 / 3 ))
-      line="${line:0:width-tail_width-1}…${line: -tail_width}"
+      preview="${preview:0:width-tail_width-1}…${preview: -tail_width}"
     fi
     if (( live )); then
-      printf '\r\033[2K%b  │   %s %s%b' "${DIM:-}" "${spinner[frame]}" "$line" "${RESET:-}"
+      printf '\r\033[2K%b%s%s%b' "${DIM:-}" "$prefix" "${preview:+  $preview}" "${RESET:-}"
       frame=$(( (frame + 1) % ${#spinner[@]} ))
       last_tick="$tick"
       drawn=1
     else
-      printf '%b  │   ↳ %s%b\n' "${DIM:-}" "$line" "${RESET:-}"
+      printf '%b%s %s%b\n' "${DIM:-}" "$prefix" "$preview" "${RESET:-}"
       ((count++)) || true
     fi
   done < <(
@@ -893,7 +930,7 @@ run_privileged() {
   fi
 
   if [[ -t 0 ]]; then
-    log_step "Administrator privileges required for ${prompt_desc}"
+    log_step "Administrator privileges required for ${prompt_desc}" >/dev/tty
     if sudo -v </dev/tty >/dev/tty 2>&1; then
       keep_sudo_alive
       sudo "$@"
@@ -1770,7 +1807,7 @@ run_linux_pkg_upgrade() {
   if [[ "$PKG_MGR" == "dnf" ]]; then
     log_step "Checking DNF repository for ${pkg_name}..."
     local dnf_rc=0 dnf_out
-    dnf_out=$(dnf check-update "$pkg_name" 2>&1) || dnf_rc=$?
+    { dnf_out="$(capture_progress 3 dnf check-update "$pkg_name")" || dnf_rc=$?; } 4>&1
     if [[ $dnf_rc -eq 100 ]]; then
       avail_v=$(printf '%s\n' "$dnf_out" | awk -v p="$pkg_name" '$1 ~ p {print $2; exit}')
       log_step "Found newer version: ${avail_v:-latest} (current: ${curr_v})"
@@ -1779,7 +1816,7 @@ run_linux_pkg_upgrade() {
         log_card_end "UPDATE AVAIL" "${curr_v} → ${avail_v:-latest}" "$dur"
         record_result "$id" "$scope" "UPDATE AVAIL" "${avail_v:-latest}" "$dur"
       else
-        run_privileged "${pkg_name} DNF upgrade" dnf upgrade -y "$pkg_name" 2>&1 | stream_progress 4 || upg_rc=$?
+        run_privileged "${pkg_name} DNF upgrade" dnf upgrade -y "$pkg_name" 2>&1 | stream_progress 4 may-prompt || upg_rc=$?
         dur="$(elapsed_since "$t_start")"
         if [[ $upg_rc -eq 0 ]]; then
           log_card_end "UPDATED" "Upgraded via DNF (${avail_v:-latest})" "$dur"
@@ -1811,7 +1848,7 @@ run_linux_pkg_upgrade() {
         log_card_end "UPDATE AVAIL" "${curr_v} → ${apt_cand}" "$dur"
         record_result "$id" "$scope" "UPDATE AVAIL" "${apt_cand}" "$dur"
       else
-        run_privileged "${pkg_name} APT upgrade" apt-get install -y --only-upgrade "$pkg_name" 2>&1 | stream_progress 4 || upg_rc=$?
+        run_privileged "${pkg_name} APT upgrade" apt-get install -y --only-upgrade "$pkg_name" 2>&1 | stream_progress 4 may-prompt || upg_rc=$?
         dur="$(elapsed_since "$t_start")"
         if [[ $upg_rc -eq 0 ]]; then
           log_card_end "UPDATED" "Upgraded via APT (${apt_cand})" "$dur"
@@ -1969,8 +2006,8 @@ self_update_aiup() {
   log_step "Checking the official AIup channel..."
   staged="$(mktemp "$source_dir/.aiup-update.XXXXXXXX")" || staged=""
   if [[ -n "$staged" ]] &&
-      curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 15 \
-        -o "$staged" 'https://raw.githubusercontent.com/Nan0pk/AIup/main/bin/aiup' 2>/dev/null &&
+      curl -fSL --progress-bar --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 15 \
+        -o "$staged" 'https://raw.githubusercontent.com/Nan0pk/AIup/main/bin/aiup' 2>&1 | stream_progress 0 &&
       [[ "$(head -n 1 "$staged")" == '#!/usr/bin/env bash' ]] &&
       latest="$(sed -nE 's/^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$staged")" &&
       [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && bash -n "$staged" 2>/dev/null; then
@@ -2051,8 +2088,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
     t_start="$(now_ns)"
     if [[ $DRY_RUN -eq 1 ]]; then
       log_step "Probing Hermes Agent git repository (hermes update --check)..."
-      rc=0; output=$("$hermes_bin" update --check 2>&1 | strip_cr) || rc=$?
-      printf '%s\n' "$output" | stream_progress 4
+      rc=0; { output="$(capture_progress 4 "$hermes_bin" update --check)" || rc=$?; } 4>&1
       dur="$(elapsed_since "$t_start")"
       if printf '%s\n' "$output" | grep -qiE "Update available|behind"; then
         log_card_end "UPDATE AVAIL" "New commits on origin" "$dur"
@@ -2565,9 +2601,9 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
                 log_step "Installing verified ${linux_pkg_type^^} package (v${latest_tag})..."
                 inst_rc=0
                 if [[ "$linux_pkg_type" == "rpm" ]]; then
-                  run_privileged "OpenCode Desktop RPM installation" rpm -U "$pkg_cache" 2>&1 | stream_progress 4 || inst_rc=$?
+                  run_privileged "OpenCode Desktop RPM installation" rpm -U "$pkg_cache" 2>&1 | stream_progress 4 may-prompt || inst_rc=$?
                 else
-                  run_privileged "OpenCode Desktop DEB installation" dpkg -i "$pkg_cache" 2>&1 | stream_progress 4 || inst_rc=$?
+                  run_privileged "OpenCode Desktop DEB installation" dpkg -i "$pkg_cache" 2>&1 | stream_progress 4 may-prompt || inst_rc=$?
                 fi
                 dur="$(elapsed_since "$t_start")"
                 if [[ $inst_rc -eq 0 ]]; then

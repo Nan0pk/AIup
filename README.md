@@ -166,7 +166,7 @@ aiup --force-git       # Stash uncommitted git changes, pull/build, then pop sta
 
 Normal update runs check for a newer AIup version first and resume with the original arguments after installing it. The self-update applies to installer-managed copies in `~/.local/bin`. Inventory, check, and cleanup-only runs skip it. If the startup check fails, AIup still attempts the selected target updates and includes its own failure in the summary.
 
-Interactive updates show the latest progress emitted by the active updater on one rolling line. Redirected output shows a bounded preview, and `--json` prints only the result.
+Interactive updates show elapsed time, the latest output, and how long the active updater has been quiet on one rolling line. Redirected output shows a bounded preview, and `--json` prints only the result.
 
 
 ---
