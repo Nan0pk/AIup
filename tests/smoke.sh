@@ -129,6 +129,16 @@ for i in range(25):
 ' || rc=$?
 assert_eq "stream_progress drains without SIGPIPE" "0" "$rc"
 
+# Exercise a non-C collation when en_US is installed, and assert the actual output.
+progress_locale="$(locale -a 2>/dev/null | awk 'tolower($0) ~ /^en_us\.utf-?8$/ { print; exit }')"
+progress_out="$(LC_ALL="${progress_locale:-C}" bash -c '
+set -uo pipefail
+source <(sed -n "/^stream_progress()/,/^}/p" "$1")
+OUTPUT_FORMAT=text
+printf "\033[31mfirst\033[0m\rsecond\n" | stream_progress 3
+' bash "$AIUP" 2>&1)"
+assert_eq "stream_progress strips ANSI under non-C collation" $'  │   ↳ first\n  │   ↳ second' "$progress_out"
+
 # 7. Version comparison helper accuracy
 rc_gt=0; rc_eq=0; rc_lt=0; rc_win=0
 bash -c 'source <(sed -n "/^is_version_gt()/,/^}/p" "'"$AIUP"'"); is_version_gt "v1.19.6" "1.19.5"' || rc_gt=$?

@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 ORIGINAL_ARGS=("$@")
 
 # Detect Operating System & Architecture (preserve Windows $env:OS for child processes)
@@ -597,7 +597,8 @@ stream_progress() {
       tick="${EPOCHREALTIME:0:${#EPOCHREALTIME}-5}"
       [[ "$tick" == "$last_tick" ]] && continue
     fi
-    line="$(printf '%s\n' "$line" | sed -E "$esc_strip; s/[[:cntrl:]]//g; s/^[[:space:]]*//; s/[[:space:]]*$//")"
+    # ANSI byte ranges require bytewise collation regardless of the terminal locale.
+    line="$(printf '%s\n' "$line" | LC_ALL=C sed -E "$esc_strip; s/[[:cntrl:]]//g; s/^[[:space:]]*//; s/[[:space:]]*$//")"
     [[ -z "$line" || "$line" =~ ^[═─━_=-]{3,}$ || "$line" =~ ^[█░▒◒◐◓◑\\|/-]+$ ]] && continue
     if (( ${#line} > width )); then
       tail_width=$(( (width - 1) * 2 / 3 ))
