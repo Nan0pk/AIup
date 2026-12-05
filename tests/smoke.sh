@@ -120,7 +120,7 @@ print("PASS: inventory JSON schema valid")
 rc=0
 bash -c '
 set -uo pipefail
-source <(sed -n "/^OUTPUT_FORMAT=/p; /^stream_progress()/,/^}/p" "'"$AIUP"'")
+source <(sed -n -e "/^OUTPUT_FORMAT=/p" -e "/^stream_progress()/,/^}/p" "'"$AIUP"'")
 OUTPUT_FORMAT="text" BOLD="" DIM="" RESET="" GRAY=""
 '"$PY_BIN"' -c "import time
 for i in range(25):
