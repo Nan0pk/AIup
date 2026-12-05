@@ -931,6 +931,8 @@ run_privileged() {
 
   if [[ -t 0 ]]; then
     log_step "Administrator privileges required for ${prompt_desc}" >/dev/tty
+    # The caller opens its own terminal intentionally so sudo can prompt.
+    # shellcheck disable=SC2024
     if sudo -v </dev/tty >/dev/tty 2>&1; then
       keep_sudo_alive
       sudo "$@"
@@ -967,6 +969,8 @@ preauth_sudo_if_safe() {
     echo -e "  ${DIM}│${RESET}   ${GRAY}↳${RESET} ${LIGHT_GRAY}Pre-authenticating upfront (-S/--sudo) for unattended batch sync...${RESET}"
   fi
 
+  # The caller opens its own terminal intentionally so sudo can prompt.
+  # shellcheck disable=SC2024
   if sudo -v </dev/tty >/dev/tty 2>&1; then
     keep_sudo_alive
     [[ "$OUTPUT_FORMAT" != "json" ]] && echo -e "  ${DIM}└──${RESET} ${GREEN}✔ Sudo session established (active keep-alive)${RESET}\n"
@@ -1716,8 +1720,6 @@ run_winget_app() {
   local scope="$3"       # "CLI" or "DESKTOP"
   local pkg_id="$4"
   local local_ver="$5"
-  local card_type
-  card_type="$(printf '%s' "$scope" | tr '[:upper:]' '[:lower:]')"
 
   local t_start dur wg_info inst_v avail_v curr_v upg_rc=0 post_v
   t_start="$(now_ns)"
@@ -2854,8 +2856,8 @@ if [[ $DO_CLEANUP -eq 1 && ("$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "clean"
     else
       cleaned_npm=0
       gc_info=""
-      if [[ $log_count -gt 0 ]]; then
-        rm -rf "${npm_logs_dir}/"* 2>/dev/null || true
+      if [[ $log_count -gt 0 && -d "$npm_logs_dir" ]]; then
+        rm -rf "${npm_logs_dir:?}/"* 2>/dev/null || true
         cleaned_npm=1
       fi
       if [[ "$FILTER_TYPE" == "clean" || $NPM_DID_UPDATE -eq 1 || $log_count -gt 0 ]]; then
