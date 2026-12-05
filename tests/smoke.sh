@@ -131,12 +131,14 @@ assert_eq "stream_progress drains without SIGPIPE" "0" "$rc"
 
 # Exercise a non-C collation when en_US is installed, and assert the actual output.
 progress_locale="$(locale -a 2>/dev/null | awk 'tolower($0) ~ /^en_us\.utf-?8$/ { print; exit }')"
+progress_rc=0
 progress_out="$(LC_ALL="${progress_locale:-C}" bash -c '
 set -uo pipefail
 eval "$(sed -n "/^stream_progress()/,/^}/p" "$1")"
 OUTPUT_FORMAT=text
 printf "\033[31mfirst\033[0m\rsecond\n" | stream_progress 3
-' bash "$AIUP" 2>&1)"
+' bash "$AIUP" 2>&1)" || progress_rc=$?
+assert_eq "stream_progress locale test exit" "0" "$progress_rc"
 assert_eq "stream_progress strips ANSI under non-C collation" $'  │   ↳ first\n  │   ↳ second' "$progress_out"
 
 # 7. Version comparison helper accuracy
