@@ -120,7 +120,7 @@ print("PASS: inventory JSON schema valid")
 rc=0
 bash -c '
 set -uo pipefail
-source <(sed -n "/^OUTPUT_FORMAT=/p; /^stream_progress()/,/^}/p" "'"$AIUP"'")
+eval "$(sed -n -e "/^OUTPUT_FORMAT=/p" -e "/^stream_progress()/,/^}/p" "'"$AIUP"'")"
 OUTPUT_FORMAT="text" BOLD="" DIM="" RESET="" GRAY=""
 '"$PY_BIN"' -c "import time
 for i in range(25):
@@ -130,21 +130,23 @@ for i in range(25):
 assert_eq "stream_progress drains without SIGPIPE" "0" "$rc"
 
 # Exercise a non-C collation when en_US is installed, and assert the actual output.
-progress_locale="$(locale -a 2>/dev/null | awk 'tolower($0) ~ /^en_us\.utf-?8$/ { print; exit }')"
+progress_locale="$(locale -a 2>/dev/null | awk '!found && tolower($0) ~ /^en_us\.utf-?8$/ { print; found = 1 }')"
+progress_rc=0
 progress_out="$(LC_ALL="${progress_locale:-C}" bash -c '
 set -uo pipefail
-source <(sed -n "/^stream_progress()/,/^}/p" "$1")
+eval "$(sed -n "/^stream_progress()/,/^}/p" "$1")"
 OUTPUT_FORMAT=text
 printf "\033[31mfirst\033[0m\rsecond\n" | stream_progress 3
-' bash "$AIUP" 2>&1)"
+' bash "$AIUP" 2>&1)" || progress_rc=$?
+assert_eq "stream_progress locale test exit" "0" "$progress_rc"
 assert_eq "stream_progress strips ANSI under non-C collation" $'  │   ↳ first\n  │   ↳ second' "$progress_out"
 
 # 7. Version comparison helper accuracy
 rc_gt=0; rc_eq=0; rc_lt=0; rc_win=0
-bash -c 'source <(sed -n "/^is_version_gt()/,/^}/p" "'"$AIUP"'"); is_version_gt "v1.19.6" "1.19.5"' || rc_gt=$?
-bash -c 'source <(sed -n "/^is_version_gt()/,/^}/p" "'"$AIUP"'"); is_version_gt "1.19.6" "1.19.6"' || rc_eq=$?
-bash -c 'source <(sed -n "/^is_version_gt()/,/^}/p" "'"$AIUP"'"); is_version_gt "1.19.5" "1.19.6"' || rc_lt=$?
-bash -c 'source <(sed -n "/^is_version_gt()/,/^}/p" "'"$AIUP"'"); is_version_gt "4.0.0" "3.8.1"' || rc_win=$?
+bash -c 'eval "$(sed -n "/^is_version_gt()/,/^}/p" "'"$AIUP"'")"; is_version_gt "v1.19.6" "1.19.5"' || rc_gt=$?
+bash -c 'eval "$(sed -n "/^is_version_gt()/,/^}/p" "'"$AIUP"'")"; is_version_gt "1.19.6" "1.19.6"' || rc_eq=$?
+bash -c 'eval "$(sed -n "/^is_version_gt()/,/^}/p" "'"$AIUP"'")"; is_version_gt "1.19.5" "1.19.6"' || rc_lt=$?
+bash -c 'eval "$(sed -n "/^is_version_gt()/,/^}/p" "'"$AIUP"'")"; is_version_gt "4.0.0" "3.8.1"' || rc_win=$?
 assert_eq "is_version_gt 1.19.6 > 1.19.5" "0" "$rc_gt"
 assert_eq "is_version_gt 1.19.6 == 1.19.6" "1" "$rc_eq"
 assert_eq "is_version_gt 1.19.5 < 1.19.6" "1" "$rc_lt"
@@ -180,8 +182,8 @@ fi
 good_b64="$("$PY_BIN" -c 'import base64, hashlib, sys; print(base64.b64encode(hashlib.sha512(open(sys.argv[1],"rb").read()).digest()).decode())' "$tmp_hash_native")"
 good_sha256="$("$PY_BIN" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$tmp_hash_native")"
 rc_sha_ok=0; rc_sha_bad=0
-bash -c 'source <(sed -n "/^verify_sha512_b64()/,/^}/p" "'"$AIUP"'"); verify_sha512_b64 "'"$tmp_hash_f"'" "'"$good_b64"'"' || rc_sha_ok=$?
-bash -c 'source <(sed -n "/^verify_sha512_b64()/,/^}/p" "'"$AIUP"'"); verify_sha512_b64 "'"$tmp_hash_f"'" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="' || rc_sha_bad=$?
+bash -c 'eval "$(sed -n "/^verify_sha512_b64()/,/^}/p" "'"$AIUP"'")"; verify_sha512_b64 "'"$tmp_hash_f"'" "'"$good_b64"'"' || rc_sha_ok=$?
+bash -c 'eval "$(sed -n "/^verify_sha512_b64()/,/^}/p" "'"$AIUP"'")"; verify_sha512_b64 "'"$tmp_hash_f"'" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="' || rc_sha_bad=$?
 assert_eq "verify_sha512_b64 accepts matching digest" "0" "$rc_sha_ok"
 assert_eq "verify_sha512_b64 rejects tampered digest" "1" "$rc_sha_bad"
 
@@ -194,7 +196,7 @@ run_py() { "${PYTHON_CMD[@]}" "$@"; }
 to_native_path() {
   if [[ $IS_WINDOWS -eq 1 ]] && command -v cygpath &>/dev/null; then cygpath -w "$1"; else printf "%s\n" "$1"; fi
 }
-source <(sed -n "/^verify_sha256_hex()/,/^}/p" "'"$AIUP"'")
+eval "$(sed -n "/^verify_sha256_hex()/,/^}/p" "'"$AIUP"'")"
 verify_sha256_hex "'"$tmp_hash_f"'" "'"$good_sha256"'"
 ' || rc_256_ok=$?
 bash -c '
@@ -205,7 +207,7 @@ run_py() { "${PYTHON_CMD[@]}" "$@"; }
 to_native_path() {
   if [[ $IS_WINDOWS -eq 1 ]] && command -v cygpath &>/dev/null; then cygpath -w "$1"; else printf "%s\n" "$1"; fi
 }
-source <(sed -n "/^verify_sha256_hex()/,/^}/p" "'"$AIUP"'")
+eval "$(sed -n "/^verify_sha256_hex()/,/^}/p" "'"$AIUP"'")"
 verify_sha256_hex "'"$tmp_hash_f"'" "0000000000000000000000000000000000000000000000000000000000000000"
 ' || rc_256_bad=$?
 rm -f "$tmp_hash_f"
