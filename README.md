@@ -182,6 +182,10 @@ Interactive updates show elapsed time, the latest output, and how long the activ
 
 ## 🧪 Tests
 
+GitHub Actions runs the Bash smoke tests on Linux and the PowerShell/CMD launcher
+smoke tests on Windows for pull requests and pushes to `main`. These checks do
+not verify live updates or macOS behavior.
+
 Linux / macOS / Git Bash:
 
 ```bash
