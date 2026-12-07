@@ -1,5 +1,7 @@
 #Requires -Version 5.1
-# Windows PowerShell smoke test for aiup / uai wrappers (non-mutating)
+# Windows PowerShell smoke test for aiup / uai wrappers
+param([switch]$SelfUpdateOnly)
+
 $ErrorActionPreference = 'Stop'
 
 $RootDir = Split-Path $PSScriptRoot -Parent
@@ -22,7 +24,87 @@ function Assert-True {
   }
 }
 
-# 1. PowerShell launcher help + version
+# 1. Native self-update and Windows launcher dispatch without Bash.
+$parseErrors = $null
+$launcherAst = [System.Management.Automation.Language.Parser]::ParseFile($AiupPs1, [ref]$null, [ref]$parseErrors)
+if ($parseErrors) { throw ($parseErrors | Out-String) }
+foreach ($name in @('Get-AiupEngineVersion', 'Invoke-AiupSelfUpdate', 'Write-AiupSelfUpdateResult')) {
+  $definition = $launcherAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+  }, $false)
+  if (-not $definition) { throw "Could not find $name in the Windows launcher." }
+  . ([scriptblock]::Create($definition.Extent.Text))
+}
+
+function Test-AiupSelfUpdate {
+  param($FixtureRoot)
+
+  function Invoke-WebRequest {
+    param($Uri, [switch]$UseBasicParsing, $TimeoutSec, $MaximumRedirection, $OutFile)
+    if ($Uri -ne 'https://raw.githubusercontent.com/Nan0pk/AIup/main/bin/aiup') {
+      throw "Unexpected download URL: $Uri"
+    }
+    [System.IO.File]::WriteAllText($OutFile, $downloadBody)
+    if ($downloadFails) { throw 'Simulated interrupted download' }
+  }
+
+  $fixture = Join-Path $FixtureRoot 'aiup'
+  $oldBody = "#!/usr/bin/env bash" + [char]10 + 'VERSION="1.9.0"' + [char]10
+  $newBody = "#!/usr/bin/env bash" + [char]10 + 'VERSION="1.10.0"' + [char]10
+  [System.IO.File]::WriteAllText($fixture, $oldBody)
+
+  $downloadFails = $false
+  $downloadBody = $newBody
+  $update = Invoke-AiupSelfUpdate -EnginePath $fixture
+  $json = Write-AiupSelfUpdateResult -Result $update -Json | ConvertFrom-Json
+  Assert-True 'self-update replaces the engine and reports the new version' (
+    $json.mode -eq 'self-update' -and $json.version -eq '1.10.0' -and $json.counts.updated -eq 1 -and
+    $json.results[0].status -eq 'UPDATED' -and [System.IO.File]::ReadAllText($fixture) -ceq $newBody
+  )
+
+  $sameVersion = Invoke-AiupSelfUpdate -EnginePath $fixture
+  $downloadBody = $oldBody
+  $olderVersion = Invoke-AiupSelfUpdate -EnginePath $fixture
+  Assert-True 'self-update skips the same or an older version' (
+    $sameVersion.Status -eq 'UP TO DATE' -and $olderVersion.Status -eq 'UP TO DATE'
+  )
+
+  $downloadBody = 'VERSION="99.0.0"'
+  $invalid = Invoke-AiupSelfUpdate -EnginePath $fixture
+  $downloadBody = $oldBody
+  $downloadFails = $true
+  $interrupted = Invoke-AiupSelfUpdate -EnginePath $fixture
+  Assert-True 'invalid and interrupted downloads preserve the installed engine' (
+    $invalid.Status -eq 'FAILED' -and $interrupted.Status -eq 'FAILED' -and
+    [System.IO.File]::ReadAllText($fixture) -ceq $newBody -and
+    @(Get-ChildItem -LiteralPath $FixtureRoot -Force).Count -eq 1
+  )
+}
+
+$fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('aiup-self-update-smoke-' + [guid]::NewGuid().ToString('N'))
+[void][System.IO.Directory]::CreateDirectory($fixtureRoot)
+try {
+  Test-AiupSelfUpdate -FixtureRoot $fixtureRoot
+} finally {
+  foreach ($fixtureFile in (Get-ChildItem -LiteralPath $fixtureRoot -File -Force)) {
+    Remove-Item -LiteralPath $fixtureFile.FullName -Force
+  }
+  Remove-Item -LiteralPath $fixtureRoot
+}
+
+foreach ($launcher in @($AiupPs1, $UaiPs1, $AiupCmd, $UaiCmd)) {
+  & $launcher --json --self-update --check
+  Assert-True "$(Split-Path $launcher -Leaf) dispatches self-update and rejects check mode" ($LASTEXITCODE -eq 2)
+}
+
+if ($SelfUpdateOnly) {
+  Write-Host "PowerShell Summary: $pass passed, $fail failed"
+  if ($fail -gt 0) { exit 1 }
+  exit 0
+}
+
+# PowerShell launcher help + version
 $verOut = & $AiupPs1 -v
 Assert-True 'aiup.ps1 -v succeeds' ($LASTEXITCODE -eq 0 -and $verOut -match 'aiup version')
 
