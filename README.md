@@ -65,7 +65,7 @@ Or install remotely from GitHub:
 irm https://raw.githubusercontent.com/Nan0pk/AIup/main/install.ps1 | iex
 ```
 
-Installs `aiup` and `uai` (`.ps1`, `.cmd`, and POSIX core) into `%USERPROFILE%\.local\bin`, adds it to your User `PATH`, and configures PowerShell tab completion. Requires [Git for Windows](https://gitforwindows.org/) (Git Bash) and Python 3.
+Installs `aiup` and `uai` (`.ps1`, `.cmd`, and POSIX core) into `%USERPROFILE%\.local\bin`, adds it to your User `PATH`, and configures PowerShell tab completion. Run `aiup --self-update` from PowerShell or Command Prompt to update AIup using only built-in Windows PowerShell. Inventory and target updates use [Git for Windows](https://gitforwindows.org/) (Git Bash), and some checks require Python 3.
 
 ### Linux / macOS / Git Bash
 

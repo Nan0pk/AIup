@@ -94,10 +94,10 @@ $hasGitBash = @(
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
 
 if (-not $hasGitBash) {
-  Write-Warning 'Git Bash was not detected. Install Git for Windows (winget install Git.Git) to run aiup.'
+  Write-Warning 'Git Bash was not detected. It is required for inventory and target updates. aiup --self-update uses Windows PowerShell.'
 }
 if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Command python3 -ErrorAction SilentlyContinue)) {
-  Write-Warning 'Python 3 was not detected on PATH. Some checks (JSON, version comparisons) require Python 3.'
+  Write-Warning 'Python 3 was not detected on PATH. Some inventory and target update checks require Python 3.'
 }
 
 Write-Host "✔ aiup installed to $InstallDir (commands: aiup, uai)" -ForegroundColor Green
