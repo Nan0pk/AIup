@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   aiup Windows Installer
@@ -42,7 +42,7 @@ function Install-AiupAsset {
   }
 }
 
-Write-Host "`n⚡ Installing aiup (Universal AI Harness & Desktop Updater)..." -ForegroundColor Cyan
+Write-Host "`nInstalling aiup (Universal AI Harness & Desktop Updater)..." -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $CompDir -Force | Out-Null
@@ -65,7 +65,7 @@ $alreadyInUserPath = $pathEntries | Where-Object { $_.TrimEnd('\') -ieq $normIns
 if (-not $alreadyInUserPath) {
   $newUserPath = (@($InstallDir) + $pathEntries) -join ';'
   [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
-  Write-Host "  ↳ Added $InstallDir to User PATH" -ForegroundColor Cyan
+  Write-Host "  Added $InstallDir to User PATH" -ForegroundColor Cyan
 }
 if (($env:Path -split ';' | ForEach-Object { $_.TrimEnd('\') }) -notcontains $normInstall) {
   $env:Path = "$InstallDir;$env:Path"
@@ -82,7 +82,7 @@ if ($PROFILE) {
   if (-not $existingProfile -or $existingProfile -notmatch [regex]::Escape('# Added by aiup installer')) {
     $snippet = "`n# Added by aiup installer`nif (Test-Path -LiteralPath '$compScript') { . '$compScript' }`n"
     Add-Content -LiteralPath $PROFILE -Value $snippet -Encoding UTF8
-    Write-Host "  ↳ Enabled PowerShell tab completion in $PROFILE" -ForegroundColor Cyan
+    Write-Host "  Enabled PowerShell tab completion in $PROFILE" -ForegroundColor Cyan
   }
 }
 
@@ -100,5 +100,5 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Comma
   Write-Warning 'Python 3 was not detected on PATH. Some inventory and target update checks require Python 3.'
 }
 
-Write-Host "✔ aiup installed to $InstallDir (commands: aiup, uai)" -ForegroundColor Green
+Write-Host "aiup installed to $InstallDir (commands: aiup, uai)" -ForegroundColor Green
 Write-Host "  Run 'aiup -l' or 'uai -l' to inspect your installed AI harnesses and desktop apps.`n"
