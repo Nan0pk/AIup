@@ -302,23 +302,24 @@ fi
 
 # Hermes helpers: portable lowercase (bash 3.2 has no ${x,,}) and package
 # classification against the two real Appx identities.
-hermes_kind_out="$(bash -c '
+# awk, not sed: BSD sed (macOS) has no \\| address delimiter, so a sed-based
+# extraction silently produces nothing there and the helpers never load.
+smoke_extract_fn() {
+  awk -v h="$1() {" 'index($0, h) == 1 { on = 1 } on { print } on && /^}/ { exit }' "$AIUP"
+}
+hermes_helpers=""
+for _fn in lower hermes_home_dir hermes_checkout_dir hermes_package hermes_install_kind hermes_package_version; do
+  hermes_helpers+="$(smoke_extract_fn "$_fn")"$'\n'
+done
+hermes_kind_out="$(HERMES_HELPERS="$hermes_helpers" bash -c '
 set -uo pipefail
 IS_WINDOWS=1
 HOME="'"$(mktemp -d)"'"
 LOCALAPPDATA_DIR="$HOME/AppData/Local"
-to_posix_path() { printf "%s\n" "$1"; }
+to_posix_path() { printf "%s\\n" "$1"; }
 resolve_bin() { return 1; }
-eval "$(sed -n "\|^lower() {|,\|^}|p" "'"$AIUP"'")"
-eval "$(sed -n "\|^hermes_home_dir() {|,\|^}|p" "'"$AIUP"'")"
-eval "$(sed -n "\|^hermes_checkout_dir() {|,\|^}|p" "'"$AIUP"'")"
-eval "$(sed -n "\|^hermes_package() {|,\|^}|p" "'"$AIUP"'")"
-eval "$(sed -n "\|^hermes_install_kind() {|,\|^}|p" "'"$AIUP"'")"
-eval "$(sed -n "\|^hermes_package_version() {|,\|^}|p" "'"$AIUP"'")"
-ensure_appx_cache() {
-  _APPX_CACHE="$MOCK_APPX"
-  return 0
-}
+eval "$HERMES_HELPERS"
+ensure_appx_cache() { _APPX_CACHE="$MOCK_APPX"; return 0; }
 out=""
 for MOCK_APPX in \
   "NousResearchInc.HermesAgent_sznbd6dv1j3v4|2026.7946.591.0" \
