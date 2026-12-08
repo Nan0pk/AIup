@@ -370,6 +370,77 @@ assert_eq "resume restarts a stopped gateway only, with a real subcommand" \
   "noop=0 restarted=1 flags=00" "$hermes_gw_out"
 rm -rf "$hermes_tmp"
 
+# 13. Boxed output must be internally aligned. printf's %-Ns and wc -m count
+#     characters (and wc -m counts bytes without a UTF-8 locale), so a
+#     double-width emoji shifted every right border. Count real columns.
+align_py="$(mktemp)"
+cat > "$align_py" <<'ALIGNPY'
+import os, subprocess, unicodedata
+def width(s):
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
+aiup = os.environ["AIUP_PATH"]
+bad = []
+for label, args in (("help", ["-h"]), ("check", ["-c"])):
+    out = subprocess.run([aiup] + args + ["--no-color"],
+                         capture_output=True, text=True).stdout
+    block = []
+    for line in out.split("\n") + [""]:
+        if line[:1] in ("\u256d", "\u2502", "\u251c", "\u2570", "\u250c", "\u2514"):
+            block.append(line.rstrip())
+        else:
+            if len(block) > 1:
+                widths = {width(b) for b in block}
+                if len(widths) > 1:
+                    bad.append(label + ": " + str(sorted(widths)))
+            block = []
+print("; ".join(bad) if bad else "aligned")
+ALIGNPY
+align_check="$(AIUP_PATH="$AIUP" "$PY_BIN" "$align_py" 2>/dev/null)"
+rm -f "$align_py"
+assert_eq "boxed borders align on display width, not character count" "aligned" "$align_check"
+
+# 14. Hermes update flags degrade with the build. Older checkouts predate
+#     --no-gateway-restart and reject it with argparse's exit 2, which used to
+#     be reported as "Hermes refused an in-place update".
+flags_tmp="$(mktemp -d)"
+mkdir -p "$flags_tmp/bin"
+printf '%s\n' '#!/bin/sh
+case "$*" in
+  "update --help") echo "usage: hermes update [-h] [--check] [--yes]"; exit 0 ;;
+esac
+exit 0' > "$flags_tmp/bin/hermes-old"
+printf '%s\n' '#!/bin/sh
+case "$*" in
+  "update --help") echo "usage: hermes update [-h] [--check] [--yes] [--no-gateway-restart]"; exit 0 ;;
+esac
+exit 0' > "$flags_tmp/bin/hermes-new"
+chmod +x "$flags_tmp/bin/hermes-old" "$flags_tmp/bin/hermes-new"
+flags_out="$("$PY_BIN" - "$AIUP" "$flags_tmp/bin" <<'FLAGPY'
+import subprocess, sys
+aiup, binn = sys.argv[1], sys.argv[2]
+def extract(name):
+    lines = open(aiup, encoding="utf-8").read().split("\n")
+    for i, l in enumerate(lines):
+        if l.startswith(name + "() {"):
+            j = i
+            while lines[j].rstrip() != "}":
+                j += 1
+            return "\n".join(lines[i:j + 1])
+    return ""
+prelude = "\n".join(extract(n) for n in ("hermes_update_flags", "hermes_is_argparse_error"))
+script = prelude + f"""
+printf '%s|%s\n' "$(hermes_update_flags {binn}/hermes-old)" "$(hermes_update_flags {binn}/hermes-new)"
+out=$(printf 'hermes: error: unrecognized arguments: --no-gateway-restart')
+hermes_is_argparse_error "$out" && printf 'argparse\n' || printf 'refusal\n'
+"""
+print(subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout.strip())
+FLAGPY
+)"
+assert_eq "hermes update flags adapt to the installed build" \
+  "--yes|--yes --no-gateway-restart
+argparse" "$flags_out"
+rm -rf "$flags_tmp"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 [[ $FAIL -eq 0 ]]
