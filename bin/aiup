@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="1.2.2"
+VERSION="1.3.0"
 ORIGINAL_ARGS=("$@")
 
 # Detect Operating System & Architecture (preserve Windows $env:OS for child processes)
@@ -102,12 +102,16 @@ else
   RESET=""
 fi
 
+# POSIX ERE that strips ANSI SGR/CSI sequences (shared by stream_progress and last_meaningful_line)
+ESC_STRIP=$'s/\x1B\\[[0-?]*[ -/]*[@-~]//g'
+
 # Execution state
 declare -a REPORT_NAMES=()
 declare -a REPORT_TYPES=()
 declare -a REPORT_STATUS=()
 declare -a REPORT_DETAILS=()
 declare -a REPORT_DURATIONS=()
+declare -a REPORT_REASONS=()
 
 DRY_RUN=0          # 1 for -c/--check
 SELF_ONLY=0
@@ -524,12 +528,24 @@ record_result() {
   local status="$3"
   local detail="$4"
   local duration="$5"
+  local reason="${6:-}"
 
   REPORT_NAMES+=("$name")
   REPORT_TYPES+=("$type")
   REPORT_STATUS+=("$status")
   REPORT_DETAILS+=("$detail")
   REPORT_DURATIONS+=("$duration")
+  REPORT_REASONS+=("$reason")
+
+  # A skip the user can read: print WHY even when the terse card badge only
+  # had room for "SKIPPED" (a long reason never fits the one-line card), and
+  # say what to do about it when that is not the same as the reason.
+  if [[ "$status" == "SKIPPED" && -n "$reason" && "$OUTPUT_FORMAT" != "json" ]]; then
+    echo -e "  ${DIM}│${RESET}   ${GRAY}↳ Why:${RESET}  ${LIGHT_GRAY}${reason}${RESET}"
+    if [[ -n "$detail" && "$detail" != "$reason" ]]; then
+      echo -e "  ${DIM}│${RESET}   ${GRAY}↳ Next:${RESET} ${LIGHT_GRAY}${detail}${RESET}"
+    fi
+  fi
 }
 
 log_card_start() {
@@ -1212,11 +1228,211 @@ get_linux_pkg_version() {
       return 0
     fi
     if command -v dpkg-query &>/dev/null && dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
-      dpkg-query -W -f='${Version}\n' "$pkg" 2>/dev/null | sed 's/-.*//'
+      dpkg-query -W -f='${Version}\n' "$pkg" 2>/dev/null | sed 's/^-.*//;s/-.*//'
       return 0
     fi
   done
   return 1
+}
+
+# Lowercase without ${x,,}: macOS still ships bash 3.2 and the smoke job
+# there runs this script, where the substitution is a hard "bad substitution".
+lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# ── Hermes Agent (NousResearch) ──────────────────────────────────────────────
+# Hermes ships three different shapes on Windows, and each has a DIFFERENT
+# update owner. `hermes update` is only correct for the first:
+#   * source checkout  <Hermes home>/hermes-agent with .git
+#                      -> `hermes update` (what aiup drives)
+#   * Microsoft Store  package NousResearchInc.HermesAgent (signed payload, no .git)
+#                      -> the Store replaces it; `hermes update` exits 2
+#   * sideload MSIX    package NousResearch.HermesBundled (.appinstaller feed)
+#                      -> Windows App Installer replaces it; `hermes update` exits 2
+# Reporting that refusal as FAILED (and the aiup run as failed) was the bug:
+# a package Hermes is not broken, it just is not ours to update.
+
+hermes_home_dir() {
+  local p="${HERMES_HOME:-}"
+  if [[ -n "$p" ]]; then
+    to_posix_path "$p"
+  elif [[ $IS_WINDOWS -eq 1 ]]; then
+    printf '%s\n' "${LOCALAPPDATA_DIR:-$HOME/AppData/Local}/hermes"
+  else
+    printf '%s\n' "$HOME/.hermes"
+  fi
+}
+
+# The git checkout a source install lives in, if there is one.
+hermes_checkout_dir() {
+  local home cand
+  home="$(hermes_home_dir)"
+  for cand in "$home/hermes-agent" "$HOME/hermes-agent"; do
+    if [[ -d "$cand/.git" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# "<package name>|<version>" of a Windows Hermes/Store package, if any.
+hermes_package() {
+  [[ $IS_WINDOWS -eq 1 ]] || return 1
+  ensure_appx_cache || return 1
+  # Two real identities: the Microsoft Store package is
+  # NousResearchInc.HermesAgent_sznbd6dv1j3v4, the sideloaded App Installer
+  # package is NousResearch.HermesBundled_e60prshbsznhj, and older sideload
+  # builds shipped as NousResearch.Hermes_*. Anchored on the package name
+  # (not the PublisherId) so an upgrade that changes the hash still matches.
+  printf '%s\n' "$_APPX_CACHE" |
+    awk -F'|' 'toupper($1) ~ /^NOUSRESEARCH(INC)?\.HERMES(AGENT|BUNDLED)?(_|$)/ {print; exit}'
+}
+
+# store | msix | source | unknown — who owns this host's Hermes install.
+hermes_install_kind() {
+  local pkg name
+  if pkg="$(hermes_package)" && [[ -n "$pkg" ]]; then
+    name="${pkg%%|*}"
+    case "$(lower "$name")" in
+      *hermesagent*) echo "store"; return 0 ;;
+    esac
+    echo "msix"
+    return 0
+  fi
+  if hermes_checkout_dir >/dev/null 2>&1; then
+    echo "source"
+    return 0
+  fi
+  [[ -n "$(resolve_bin hermes 2>/dev/null || true)" ]] && echo "unknown" && return 0
+  return 1
+}
+
+# Who updates a non-source Hermes install, in words (used for SKIPPED reasons).
+hermes_update_owner_note() {
+  case "$1" in
+    store)
+      echo "this Hermes came from the Microsoft Store and only the Store can replace its package files; 'hermes update' refuses (exit 2) by design"
+      ;;
+    msix)
+      echo "this Hermes is the sideloaded MSIX app (.appinstaller) and only Windows App Installer can replace its package files; 'hermes update' refuses (exit 2) by design"
+      ;;
+    *)
+      echo "this Hermes has no source checkout under $(hermes_home_dir), so 'hermes update' has no git tree to move"
+      ;;
+  esac
+}
+
+hermes_package_version() {
+  local pkg
+  pkg="$(hermes_package 2>/dev/null || true)"
+  [[ -n "$pkg" ]] && printf '%s\n' "${pkg#*|}" && return 0
+  return 1
+}
+
+hermes_update_owner_action() {
+  case "$1" in
+    store) echo "Open Hermes Desktop > Settings > About > check for updates, or update it from the Microsoft Store" ;;
+    msix)  echo "Apply the update from Hermes Desktop (Settings > About) or from Windows App Installer" ;;
+    *)     echo "Install the source version with install.ps1 if you want aiup to update it" ;;
+  esac
+}
+
+# Last line of an updater's output that actually says something. Used as the
+# "why" when a step fails or is skipped: an exit code alone is not a reason.
+last_meaningful_line() {
+  printf '%s\n' "$1" |
+    LC_ALL=C sed -E "$ESC_STRIP; s/[[:cntrl:]]//g; s/^[[:space:]]*//; s/[[:space:]]*$//" |
+    grep -vE '^(|[-=─━_*]{3,}|[│┌└├─╭╮╰╯ ]+)$' |
+    awk 'NF' | tail -n 1
+}
+
+# Stop the Windows processes that keep Hermes' venv files open. Hermes' own
+# docs say an update fails half-way (WinError 32 replacing venv\Scripts\hermes.exe,
+# or a locked native .pyd) while Hermes Desktop, the gateway, or another
+# `hermes` REPL is running, because Windows refuses to replace a running
+# executable. We stop exactly those, remember what to bring back, and only
+# touch processes whose image lives inside the Hermes home — Meta's Hermes JS
+# engine also ships a hermes.exe, and that is not ours to stop.
+HERMES_STOPPED_GATEWAY=0
+HERMES_STOPPED_DESKTOP=0
+
+# The PowerShell below is single-quoted in bash so NOTHING is interpolated
+# here; the Hermes home travels in an environment variable that the child
+# process inherits. Building the command with bash double quotes is how the
+# previous version emitted "\.Path" instead of "$_.Path".
+_HERMES_PS_LIST='
+$root = $env:AIUP_HERMES_ROOT
+Get-Process -ErrorAction SilentlyContinue | Where-Object {
+  $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
+} | ForEach-Object {
+  $cmd = (Get-CimInstance Win32_Process -Filter ("ProcessId=" + $_.Id) -ErrorAction SilentlyContinue).CommandLine
+  $_.ProcessName + [char]31 + $_.Id + [char]31 + $_.Path + [char]31 + $cmd
+}'
+
+_HERMES_PS_STOP='
+Stop-Process -Id ([int]$env:AIUP_STOP_PID) -Force -ErrorAction Stop'
+
+hermes_stop_windows_holders() {
+  local home_win name pid exe cmd exe_n home_n stopped=0
+  [[ $IS_WINDOWS -eq 1 ]] || return 0
+  command -v powershell.exe &>/dev/null || return 0
+  home_win="$(to_native_path "$(hermes_home_dir)")"
+  # Only processes whose image lives inside the Hermes home are ours: Meta's
+  # Hermes JS engine also ships a hermes.exe, and stopping that would be wrong.
+  # [char]31 (unit separator) delimits the fields: a Windows path can contain
+  # almost anything except that control character, so "|" would be unsound.
+  while IFS=$'\x1f' read -r name pid exe cmd; do
+    [[ -n "$name" && -n "$pid" ]] || continue
+    # Belt and braces: PowerShell already filtered on this, but the executable
+    # path is the only thing that makes a process ours. Meta's Hermes JS engine
+    # ships its own hermes.exe and must never be stopped. Compare normalized
+    # (lowercase, forward-slash) prefixes so this is a plain string test rather
+    # than a backslash-laden glob.
+    exe_n="$(lower "$exe" | tr '\\' '/')"
+    home_n="$(lower "$home_win" | tr '\\' '/')"
+    [[ "$exe_n" == "$home_n"/* ]] || continue
+    # The gateway is the long-lived service; the Desktop shell is the Electron
+    # app. A plain `hermes chat` REPL is neither — closing it is still
+    # required so the venv unlocks, but it is not something to relaunch.
+    if [[ "$(lower "$cmd")" == *"gateway run"* ]]; then
+      HERMES_STOPPED_GATEWAY=1
+    fi
+    case "$(lower "$exe")" in
+      *\\apps\\desktop\\*|*\\win-unpacked\\*|*/apps/desktop/*) HERMES_STOPPED_DESKTOP=1 ;;
+    esac
+    if AIUP_STOP_PID="$pid" powershell.exe -NoProfile -NonInteractive \
+         -Command "$_HERMES_PS_STOP" </dev/null >/dev/null 2>&1; then
+      ((stopped++)) || true
+      log_step "Closed ${name} (PID ${pid}) so Windows releases the locked venv files"
+    fi
+  done < <(AIUP_HERMES_ROOT="$home_win" powershell.exe -NoProfile -NonInteractive \
+             -Command "$_HERMES_PS_LIST" </dev/null 2>/dev/null | strip_cr || true)
+  [[ $stopped -gt 0 ]]
+}
+
+# Bring back only what we stopped. Leaving a machine's bot offline because an
+# updater closed its gateway is worse than the update; conversely, starting a
+# gateway the user never ran would be an unasked-for side effect.
+hermes_resume_after_update() {
+  local hb
+  [[ $IS_WINDOWS -eq 1 ]] || return 0
+  if [[ $HERMES_STOPPED_GATEWAY -eq 1 ]]; then
+    hb="$(resolve_bin hermes 2>/dev/null || true)"
+    if [[ -n "$hb" ]]; then
+      log_step "Bringing the Hermes gateway back on the updated code..."
+      if "$hb" gateway start </dev/null >/dev/null 2>&1 || "$hb" gateway restart </dev/null >/dev/null 2>&1; then
+        log_step "Hermes gateway is running again"
+      else
+        log_step "Gateway did not come back on its own; run 'hermes gateway start'"
+      fi
+    fi
+  fi
+  if [[ $HERMES_STOPPED_DESKTOP -eq 1 ]]; then
+    log_step "Reopen Hermes Desktop to pick up the updated build"
+  fi
+  return 0
 }
 
 get_version() {
@@ -1236,8 +1452,25 @@ get_version() {
       [[ -n "$bin_path" ]] && "$bin_path" --version 2>&1 | strip_cr | head -n 1 | awk '{print $2}' || echo "not installed"
       ;;
     hermes)
+      # A packaged Hermes (Store/MSIX) has no git checkout; its payload version
+      # is what `hermes --version` prints, but the package version is what the
+      # Store/App Installer moves. Prefer the package when there is one.
+      local _hpv=""
+      if [[ $IS_WINDOWS -eq 1 ]]; then
+        _hpv="$(hermes_package_version 2>/dev/null || true)"
+      fi
+      if [[ -n "$_hpv" ]]; then
+        echo "$_hpv"
+        return 0
+      fi
       bin_path="$(resolve_bin hermes 2>/dev/null || true)"
-      [[ -n "$bin_path" ]] && ("$bin_path" --version 2>&1 | strip_cr | head -n 1 | grep -oE 'v?[0-9]+\.[0-9]+(\.[0-9]+)?' || echo "installed") || echo "not installed"
+      if [[ -n "$bin_path" ]]; then
+        local _hv
+        _hv="$("$bin_path" --version 2>&1 | strip_cr | grep -oE 'v?[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)"
+        echo "${_hv:-installed}"
+      else
+        echo "not installed"
+      fi
       ;;
     opencode)
       bin_path="$(resolve_bin opencode 2>/dev/null || true)"
@@ -1491,9 +1724,14 @@ get_version() {
       fi
       ;;
     hermes-desktop)
+      # The Desktop UI ships two ways on Windows: packaged (Store/MSIX, updated
+      # only by the package owner) or built from the source checkout
+      # (`hermes desktop`). Both are reported, but never as an update target of
+      # their own — the MSIX is not ours and the source one is rebuilt by
+      # `hermes update`.
       if [[ $IS_WINDOWS -eq 1 ]]; then
         local appx_v
-        appx_v="$(get_appx_version 'NousResearch.Hermes' || true)"
+        appx_v="$(hermes_package_version 2>/dev/null || true)"
         if [[ -n "$appx_v" ]]; then
           echo "$appx_v"
           return 0
@@ -1686,7 +1924,8 @@ run_self_updater_cli() {
     log_step "Skipping update execution (${bin_name} has no non-mutating --check mode)"
     dur="$(elapsed_since "$t_start")"
     log_card_end "SKIPPED" "v${curr_v#v} (no CLI --check)" "$dur"
-    record_result "$id" "CLI" "SKIPPED" "No CLI --check" "$dur"
+    record_result "$id" "CLI" "SKIPPED" "Re-run with updates enabled (no -c)" "$dur" \
+      "${bin_name} ships no non-mutating --check mode, so a dry run cannot verify it without changing your install"
     return 0
   fi
 
@@ -1727,7 +1966,8 @@ run_winget_app() {
   if [[ $HAS_WINGET -eq 0 ]]; then
     dur="$(elapsed_since "$t_start")"
     log_card_end "SKIPPED" "v${local_ver#v} (winget unavailable)" "$dur"
-    record_result "$id" "$scope" "SKIPPED" "No winget" "$dur"
+    record_result "$id" "$scope" "SKIPPED" "Install winget, or update this app in its own UI" "$dur" \
+      "winget is not on PATH on this machine, so the package manifest cannot be queried or upgraded"
     return 0
   fi
 
@@ -1783,14 +2023,16 @@ check_github_release_status() {
 
   if [[ -z "$latest_tag" ]]; then
     log_card_end "SKIPPED" "GitHub check unavailable (local v${curr_v#v})" "$dur"
-    record_result "$id" "$scope" "SKIPPED" "Check failed" "$dur"
+    record_result "$id" "$scope" "SKIPPED" "Retry later, or check the release page directly" "$dur" \
+      "the GitHub releases API for ${repo} could not be reached (offline, rate-limited, or no published release)"
   elif is_version_gt "$latest_tag" "$curr_v"; then
     if [[ $DRY_RUN -eq 1 ]]; then
       log_card_end "UPDATE AVAIL" "v${curr_v#v} → v${latest_tag}" "$dur"
       record_result "$id" "$scope" "UPDATE AVAIL" "v${latest_tag}" "$dur"
     else
       log_card_end "SKIPPED" "v${latest_tag}: no automated updater for this install channel" "$dur"
-      record_result "$id" "$scope" "SKIPPED" "v${latest_tag}: unsupported install channel" "$dur"
+      record_result "$id" "$scope" "SKIPPED" "v${latest_tag}: unsupported install channel" "$dur" \
+      "this copy was installed by a channel AIup cannot drive unattended (app store or self-managed); v${latest_tag} is available upstream"
     fi
   else
     log_card_end "UP TO DATE" "Version v${curr_v#v} is current" "$dur"
@@ -1825,7 +2067,8 @@ run_linux_pkg_upgrade() {
           record_result "$id" "$scope" "UPDATED" "${avail_v:-Upgraded}" "$dur"
         elif [[ $upg_rc -eq 125 ]]; then
           log_card_end "SKIPPED" "Update blocked by authorization; run: sudo dnf upgrade -y ${pkg_name}" "$dur"
-          record_result "$id" "$scope" "SKIPPED" "sudo dnf upgrade" "$dur"
+          record_result "$id" "$scope" "SKIPPED" "sudo dnf upgrade" "$dur" \
+            "the system package needs root and no sudo session was available (--no-sudo, CI, or a declined prompt)"
         else
           log_card_end "FAILED" "DNF upgrade exited ${upg_rc}" "$dur"
           record_result "$id" "$scope" "FAILED" "DNF error (${upg_rc})" "$dur"
@@ -1857,7 +2100,8 @@ run_linux_pkg_upgrade() {
           record_result "$id" "$scope" "UPDATED" "${apt_cand}" "$dur"
         elif [[ $upg_rc -eq 125 ]]; then
           log_card_end "SKIPPED" "Update blocked by authorization; run: sudo apt-get install --only-upgrade ${pkg_name}" "$dur"
-          record_result "$id" "$scope" "SKIPPED" "sudo apt upgrade" "$dur"
+          record_result "$id" "$scope" "SKIPPED" "sudo apt upgrade" "$dur" \
+            "the system package needs root and no sudo session was available (--no-sudo, CI, or a declined prompt)"
         else
           log_card_end "FAILED" "APT upgrade exited ${upg_rc}" "$dur"
           record_result "$id" "$scope" "FAILED" "APT error (${upg_rc})" "$dur"
@@ -1871,7 +2115,8 @@ run_linux_pkg_upgrade() {
   else
     dur="$(elapsed_since "$t_start")"
     log_card_end "SKIPPED" "v${curr_v} (no supported repo mgr)" "$dur"
-    record_result "$id" "$scope" "SKIPPED" "Unsupported pkg" "$dur"
+    record_result "$id" "$scope" "SKIPPED" "Install dnf/apt support, or update from the vendor" "$dur" \
+      "no supported repository manager (dnf/apt) is present, so the package cannot be upgraded from here"
   fi
 }
 
@@ -2083,43 +2328,143 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
   run_self_updater_cli "kilo"     "Kilo Agent (kilo)"          "kilo"     "upgrade" "Checking Kilo Agent distribution..."            "already installed|up to date" "Upgrade complete|Upgraded"
   run_self_updater_cli "goose"    "Goose CLI (goose)"          "goose"    "update"  "Checking Goose CLI latest release..."           "already on the latest" "successfully"
 
-  # 8. Hermes Agent (supports native --check)
+  # 8. Hermes Agent — the update owner depends on HOW Hermes was installed.
   hermes_bin="$(resolve_bin hermes 2>/dev/null || true)"
-  if [[ -n "$hermes_bin" ]] && should_run "hermes" "cli"; then
+  hermes_kind="$(hermes_install_kind 2>/dev/null || true)"
+  if [[ -n "$hermes_kind" ]] && should_run "hermes" "cli"; then
     log_card_start "Hermes Agent (hermes)" "cli"
     t_start="$(now_ns)"
-    if [[ $DRY_RUN -eq 1 ]]; then
-      log_step "Probing Hermes Agent git repository (hermes update --check)..."
-      rc=0; { output="$(capture_progress 4 "$hermes_bin" update --check)" || rc=$?; } 4>&1
-      dur="$(elapsed_since "$t_start")"
-      if printf '%s\n' "$output" | grep -qiE "Update available|behind"; then
-        log_card_end "UPDATE AVAIL" "New commits on origin" "$dur"
-        record_result "hermes" "CLI" "UPDATE AVAIL" "New commits on origin" "$dur"
-      elif [[ $rc -ne 0 ]]; then
-        log_card_end "FAILED" "hermes --check exited ${rc}" "$dur"
-        record_result "hermes" "CLI" "FAILED" "Exit ${rc}" "$dur"
-      else
-        log_card_end "UP TO DATE" "Up to date with origin" "$dur"
-        record_result "hermes" "CLI" "UP TO DATE" "Up to date" "$dur"
-      fi
-    else
-      log_step "Updating Hermes dependencies and core engine..."
-      rc=0; { output="$(capture_progress 4 "$hermes_bin" update --yes --no-gateway-restart)" || rc=$?; } 4>&1
-      dur="$(elapsed_since "$t_start")"
-      if printf '%s\n' "$output" | grep -qi "already up to date"; then
-        log_card_end "UP TO DATE" "Already up to date" "$dur"
-        record_result "hermes" "CLI" "UP TO DATE" "Up to date" "$dur"
-      elif [[ $rc -ne 0 ]]; then
-        log_card_end "FAILED" "hermes update exited ${rc}" "$dur"
-        record_result "hermes" "CLI" "FAILED" "Exit ${rc}" "$dur"
-      elif printf '%s\n' "$output" | grep -qiE "Updated|Successfully|Pulled|Installed"; then
-        log_card_end "UPDATED" "Dependencies & git synced" "$dur"
-        record_result "hermes" "CLI" "UPDATED" "Synced" "$dur"
-      else
-        log_card_end "UP TO DATE" "Verified (exit 0)" "$dur"
-        record_result "hermes" "CLI" "UP TO DATE" "Verified" "$dur"
-      fi
-    fi
+    hermes_pkg_v="$(hermes_package_version 2>/dev/null || true)"
+
+    case "$hermes_kind" in
+      store|msix)
+        # Package-owned: `hermes update` refuses (exit 2) because the signed
+        # payload has no .git. The Store / App Installer owns the update, so
+        # this is a skip with a reason — not a failure, and not a git probe.
+        if [[ -n "$hermes_pkg_v" ]]; then
+          log_step "Detected ${hermes_kind/msix/MSIX} package ${hermes_pkg_v} (no source checkout)"
+        else
+          log_step "Detected a packaged Hermes install (no source checkout)"
+        fi
+        log_step "Update owner: $(hermes_update_owner_action "$hermes_kind")"
+        dur="$(elapsed_since "$t_start")"
+        log_card_end "SKIPPED" "v${hermes_pkg_v:-package} (package-managed)" "$dur"
+        record_result "hermes" "CLI" "SKIPPED" "$(hermes_update_owner_action "$hermes_kind")" "$dur" \
+          "$(hermes_update_owner_note "$hermes_kind")"
+        ;;
+
+      source)
+        hermes_dir="$(hermes_checkout_dir)"
+        log_step "Source checkout: ${hermes_dir}"
+        # Windows locks a running program's files; Hermes' updater then dies
+        # part-way. Close the holders first, and put the gateway back after.
+        if [[ $IS_WINDOWS -eq 1 && $DRY_RUN -eq 0 ]]; then
+          if hermes_stop_windows_holders; then
+            log_step "Stopped running Hermes processes that hold the venv (Windows file locks)"
+          fi
+        fi
+        if [[ $DRY_RUN -eq 1 ]]; then
+          log_step "Probing Hermes Agent git repository (hermes update --check)..."
+          rc=0; { output="$(capture_progress 4 "$hermes_bin" update --check)" || rc=$?; } 4>&1
+          dur="$(elapsed_since "$t_start")"
+          verdict="$(printf '%s\n' "$output" | LC_ALL=C grep -oiE 'Already up to date|Update available[^.]*|behind [^.]*' | tail -n 1)"
+          if [[ $rc -ne 0 ]]; then
+            reason="$(last_meaningful_line "$output")"
+            log_card_end "FAILED" "hermes update --check exited ${rc}" "$dur"
+            record_result "hermes" "CLI" "FAILED" "Exit ${rc}" "$dur" "${reason:-hermes update --check exited ${rc}}"
+          elif printf '%s\n' "$output" | grep -qiE "Update available|behind"; then
+            log_card_end "UPDATE AVAIL" "${verdict:-New commits on origin}" "$dur"
+            record_result "hermes" "CLI" "UPDATE AVAIL" "${verdict:-New commits on origin}" "$dur"
+          else
+            log_card_end "UP TO DATE" "${verdict:-Up to date with origin}" "$dur"
+            record_result "hermes" "CLI" "UP TO DATE" "Up to date" "$dur"
+          fi
+        else
+          log_step "Updating Hermes dependencies and core engine (hermes update --yes --no-gateway-restart)..."
+          rc=0; { output="$(capture_progress 4 "$hermes_bin" update --yes --no-gateway-restart)" || rc=$?; } 4>&1
+          dur="$(elapsed_since "$t_start")"
+          if [[ $rc -eq 2 ]]; then
+            # Exit 2 is Hermes' "not a source install / cannot update in place"
+            # refusal — a package shape aiup did not classify, not a broken update.
+            reason="$(last_meaningful_line "$output")"
+            log_card_end "SKIPPED" "Hermes refused an in-place update" "$dur"
+            record_result "hermes" "CLI" "SKIPPED" "Update from the app that installed it" "$dur" \
+              "${reason:-hermes update exited 2: this install is not a source checkout}"
+          elif [[ $rc -ne 0 ]]; then
+            reason="$(last_meaningful_line "$output")"
+            log_card_end "FAILED" "hermes update exited ${rc}" "$dur"
+            record_result "hermes" "CLI" "FAILED" "Exit ${rc}" "$dur" "${reason:-hermes update exited ${rc}}"
+          elif printf '%s\n' "$output" | grep -qi "already up to date"; then
+            log_card_end "UP TO DATE" "Already up to date" "$dur"
+            record_result "hermes" "CLI" "UP TO DATE" "Up to date" "$dur"
+          elif printf '%s\n' "$output" | grep -qiE "Updated|Successfully|Pulled|Installed|Update complete"; then
+            log_card_end "UPDATED" "Dependencies & git synced" "$dur"
+            record_result "hermes" "CLI" "UPDATED" "Synced" "$dur"
+          else
+            log_card_end "UP TO DATE" "Verified (exit 0)" "$dur"
+            record_result "hermes" "CLI" "UP TO DATE" "Verified" "$dur"
+          fi
+          # On Windows the gateways were paused by Hermes for the update; bring
+          # them back on the new code instead of leaving the machine dark.
+          hermes_resume_after_update
+        fi
+        ;;
+
+      *)
+        # We could not read the install shape (no checkout under the usual
+        # home, no package). Hermes itself retargets to the owning install, so
+        # probe it rather than skipping: only its own refusal is a skip.
+        if [[ -z "$hermes_bin" ]]; then
+          dur="$(elapsed_since "$t_start")"
+          log_card_end "SKIPPED" "checkout found, no launcher on PATH" "$dur"
+          record_result "hermes" "CLI" "SKIPPED" "Put 'hermes' on PATH (or run the installer) so aiup can drive its updater" "$dur" \
+            "found a git checkout at $(hermes_checkout_dir) but no hermes launcher, so 'hermes update' cannot be invoked"
+        else
+          log_step "Install shape unrecognized; asking Hermes how it wants to update (hermes update --check)..."
+          rc=0; { output="$(capture_progress 4 "$hermes_bin" update --check)" || rc=$?; } 4>&1
+          dur="$(elapsed_since "$t_start")"
+          verdict="$(printf '%s\n' "$output" | LC_ALL=C grep -oiE 'Already up to date|Update available[^.]*|behind [^.]*' | tail -n 1)"
+          if [[ $rc -eq 2 ]]; then
+            reason="$(last_meaningful_line "$output")"
+            log_card_end "SKIPPED" "Hermes manages its own updates" "$dur"
+            record_result "hermes" "CLI" "SKIPPED" "Update from the app that installed it" "$dur" \
+              "${reason:-hermes update --check exited 2: this install is package-managed}"
+          elif [[ $rc -ne 0 ]]; then
+            reason="$(last_meaningful_line "$output")"
+            log_card_end "FAILED" "hermes update --check exited ${rc}" "$dur"
+            record_result "hermes" "CLI" "FAILED" "Exit ${rc}" "$dur" "${reason:-hermes update --check exited ${rc}}"
+          elif [[ $DRY_RUN -eq 1 ]]; then
+            if printf '%s\n' "$output" | grep -qiE "Update available|behind"; then
+              log_card_end "UPDATE AVAIL" "${verdict:-New commits on origin}" "$dur"
+              record_result "hermes" "CLI" "UPDATE AVAIL" "${verdict:-New commits on origin}" "$dur"
+            else
+              log_card_end "UP TO DATE" "${verdict:-Up to date with origin}" "$dur"
+              record_result "hermes" "CLI" "UP TO DATE" "Up to date" "$dur"
+            fi
+          else
+            log_step "Applying update (hermes update --yes --no-gateway-restart)..."
+            rc=0; { output="$(capture_progress 4 "$hermes_bin" update --yes --no-gateway-restart)" || rc=$?; } 4>&1
+            dur="$(elapsed_since "$t_start")"
+            if [[ $rc -eq 2 ]]; then
+              reason="$(last_meaningful_line "$output")"
+              log_card_end "SKIPPED" "Hermes refused an in-place update" "$dur"
+              record_result "hermes" "CLI" "SKIPPED" "Update from the app that installed it" "$dur" \
+                "${reason:-hermes update exited 2: this install is package-managed}"
+            elif [[ $rc -ne 0 ]]; then
+              reason="$(last_meaningful_line "$output")"
+              log_card_end "FAILED" "hermes update exited ${rc}" "$dur"
+              record_result "hermes" "CLI" "FAILED" "Exit ${rc}" "$dur" "${reason:-hermes update exited ${rc}}"
+            elif printf '%s\n' "$output" | grep -qiE "Updated|Successfully|Pulled|Installed|Update complete"; then
+              log_card_end "UPDATED" "Dependencies & git synced" "$dur"
+              record_result "hermes" "CLI" "UPDATED" "Synced" "$dur"
+            else
+              log_card_end "UP TO DATE" "Verified (exit 0)" "$dur"
+              record_result "hermes" "CLI" "UP TO DATE" "Verified" "$dur"
+            fi
+          fi
+        fi
+        ;;
+    esac
   fi
 
   # 9. Python Tools via uv
@@ -2190,7 +2535,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
     if [[ ${#pip_installed[@]} -eq 0 ]]; then
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "No tracked pip AI packages installed" "$dur"
-      record_result "pip-ai" "CLI" "SKIPPED" "None installed" "$dur"
+      record_result "pip-ai" "CLI" "SKIPPED" "pip install any of them into this Python to track it" "$dur" \
+        "none of the tracked AI packages (graphifyy, aider-chat, open-webui, litellm, …) are present in this Python"
     elif [[ $DRY_RUN -eq 1 ]]; then
       dur="$(elapsed_since "$t_start")"
       if [[ ${#pip_upgradable[@]} -gt 0 ]]; then
@@ -2248,7 +2594,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
     if [[ ${#npm_installed[@]} -eq 0 ]]; then
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "No tracked global packages installed" "$dur"
-      record_result "npm-globals" "CLI" "SKIPPED" "None installed" "$dur"
+      record_result "npm-globals" "CLI" "SKIPPED" "npm i -g any of them to track it" "$dur" \
+        "none of the tracked AI npm packages (@google/gemini-cli, cline, @openai/codex, …) are installed globally"
     elif [[ $DRY_RUN -eq 1 ]]; then
       dur="$(elapsed_since "$t_start")"
       if [[ ${#npm_upgradable[@]} -gt 0 ]]; then
@@ -2337,12 +2684,14 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
       if [[ $wg_rc -eq 2 ]]; then
         dur="$(elapsed_since "$t_start")"
         log_card_end "SKIPPED" "v${lms_v#v} (self-managed in LM Studio)" "$dur"
-        record_result "lms" "CLI" "SKIPPED" "v${lms_v#v} (self-managed)" "$dur"
+        record_result "lms" "CLI" "SKIPPED" "v${lms_v#v} (self-managed)" "$dur" \
+          "LM Studio updates itself from inside the app; winget has no manifest for this copy"
       fi
     else
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "v${lms_v#v} (self-managed in LM Studio)" "$dur"
-      record_result "lms" "CLI" "SKIPPED" "v${lms_v#v} (self-managed)" "$dur"
+      record_result "lms" "CLI" "SKIPPED" "v${lms_v#v} (self-managed)" "$dur" \
+        "LM Studio is not managed by a system package manager here; use its in-app updater"
     fi
   fi
   fi
@@ -2364,14 +2713,16 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       if [[ $wg_rc -eq 2 ]]; then
         dur="$(elapsed_since "$t_start")"
         log_card_end "SKIPPED" "v${curr_v} (Microsoft Store / self-managed)" "$dur"
-        record_result "chatgpt" "DESKTOP" "SKIPPED" "v${curr_v} (Store managed)" "$dur"
+        record_result "chatgpt" "DESKTOP" "SKIPPED" "v${curr_v} (Store managed)" "$dur" \
+          "ChatGPT here is a Microsoft Store (MSIX) package with no winget manifest, so the Store owns its updates"
       fi
     elif [[ $IS_LINUX -eq 1 ]]; then
       if command -v flatpak &>/dev/null && flatpak info com.openai.ChatGPT &>/dev/null; then
         if [[ $DRY_RUN -eq 1 ]]; then
           dur="$(elapsed_since "$t_start")"
           log_card_end "SKIPPED" "Flatpak v${curr_v} (use flatpak update)" "$dur"
-          record_result "chatgpt" "DESKTOP" "SKIPPED" "Flatpak v${curr_v}" "$dur"
+          record_result "chatgpt" "DESKTOP" "SKIPPED" "Flatpak v${curr_v}" "$dur" \
+            "this ChatGPT came from Flatpak and a dry run never mutates it; update with 'flatpak update com.openai.ChatGPT'"
         else
           flatpak_rc=0
           { flatpak_out="$(capture_progress 4 flatpak update -y com.openai.ChatGPT)" || flatpak_rc=$?; } 4>&1
@@ -2393,7 +2744,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
     else
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "v${curr_v} (managed externally)" "$dur"
-      record_result "chatgpt" "DESKTOP" "SKIPPED" "Managed externally" "$dur"
+      record_result "chatgpt" "DESKTOP" "SKIPPED" "Managed externally" "$dur" \
+        "ChatGPT manages its own updates on this platform (no supported package channel found)"
     fi
   fi
 
@@ -2487,7 +2839,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       if [[ -z "$linux_pkg_type" ]]; then
         dur="$(elapsed_since "$t_start")"
         log_card_end "SKIPPED" "Requires RPM/DEB/AppImage install (detected: ${curr_v}, ${ARCH}/${PKG_MGR})" "$dur"
-        record_result "opencode-desktop" "DESKTOP" "SKIPPED" "Unsupported pkg" "$dur"
+        record_result "opencode-desktop" "DESKTOP" "SKIPPED" "Install the vendor package, or use the AppImage" "$dur" \
+          "no RPM, DEB, or AppImage install was detected (version '${curr_v}', arch ${ARCH}, pkg manager ${PKG_MGR}), so there is nothing AIup can replace"
       else
         log_step "Inspecting local ${linux_pkg_type^^} installation (v${curr_v})..."
         log_step "Querying OpenCode release manifest (latest-linux.yml)..."
@@ -2666,7 +3019,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       if [[ $wg_rc -eq 2 ]]; then
         dur="$(elapsed_since "$t_start")"
         log_card_end "SKIPPED" "IDE v${curr_v} (self-managed)" "$dur"
-        record_result "antigravity-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur"
+        record_result "antigravity-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur" \
+          "the Antigravity IDE updates itself internally and has no winget manifest for this copy"
       fi
     elif [[ $IS_LINUX -eq 1 ]] && get_linux_pkg_version antigravity &>/dev/null; then
       run_linux_pkg_upgrade "antigravity-desktop" "antigravity" "$curr_v" "$t_start"
@@ -2675,7 +3029,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       log_step "Auto-updated internally by Antigravity Desktop; CLI engine updated via 'agy'"
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "IDE v${curr_v} (self-managed)" "$dur"
-      record_result "antigravity-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur"
+      record_result "antigravity-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur" \
+        "the Antigravity IDE shell auto-updates itself; only its 'agy' CLI engine is updated by AIup"
     fi
   fi
 
@@ -2711,14 +3066,16 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       if [[ $wg_rc -eq 2 ]]; then
         dur="$(elapsed_since "$t_start")"
         log_card_end "SKIPPED" "v${curr_v} (Microsoft Store managed)" "$dur"
-        record_result "copilot" "DESKTOP" "SKIPPED" "v${curr_v} (Store)" "$dur"
+        record_result "copilot" "DESKTOP" "SKIPPED" "v${curr_v} (Store)" "$dur" \
+          "Microsoft Copilot is delivered as a Store/MSIX package with no winget manifest, so the Microsoft Store owns its updates"
       fi
     else
       if command -v gh &>/dev/null && gh extension list 2>/dev/null | grep -qi "copilot"; then
         if [[ $DRY_RUN -eq 1 ]]; then
           dur="$(elapsed_since "$t_start")"
           log_card_end "SKIPPED" "v${curr_v} (gh extension lacks --check)" "$dur"
-          record_result "copilot" "DESKTOP" "SKIPPED" "No --check" "$dur"
+          record_result "copilot" "DESKTOP" "SKIPPED" "No --check" "$dur" \
+            "the gh-copilot extension has no read-only check mode, so a dry run cannot verify it without upgrading"
         else
           rc=0; { output="$(capture_progress 3 gh extension upgrade gh-copilot)" || rc=$?; } 4>&1
           dur="$(elapsed_since "$t_start")"
@@ -2736,7 +3093,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       else
         dur="$(elapsed_since "$t_start")"
         log_card_end "SKIPPED" "v${curr_v} (self-managed)" "$dur"
-        record_result "copilot" "DESKTOP" "SKIPPED" "v${curr_v}" "$dur"
+        record_result "copilot" "DESKTOP" "SKIPPED" "v${curr_v}" "$dur" \
+          "Copilot updates itself on this platform; no gh-copilot extension or supported package channel was found"
       fi
     fi
   fi
@@ -2751,14 +3109,16 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       if [[ $wg_rc -eq 2 ]]; then
         dur="$(elapsed_since "$t_start")"
         log_card_end "SKIPPED" "v${curr_v} (self-managed)" "$dur"
-        record_result "claude-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur"
+        record_result "claude-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur" \
+          "this Claude Desktop copy was not installed through winget, so its own updater owns it"
       fi
     elif [[ $IS_LINUX -eq 1 ]] && get_linux_pkg_version claude-desktop &>/dev/null; then
       run_linux_pkg_upgrade "claude-desktop" "claude-desktop" "$curr_v" "$t_start"
     else
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "v${curr_v} (self-managed)" "$dur"
-      record_result "claude-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur"
+      record_result "claude-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur" \
+        "Claude Desktop is not installed through a supported system package manager here; its in-app updater owns it"
     fi
   fi
 
@@ -2769,13 +3129,15 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
     if [[ $IS_WINDOWS -eq 1 ]]; then
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "v${curr_v} (Store/app auto-updated)" "$dur"
-      record_result "codex-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur"
+      record_result "codex-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur" \
+        "Codex Desktop ships as a Store/MSIX app that auto-updates itself; winget has no manifest for it"
     elif [[ $IS_LINUX -eq 1 ]] && get_linux_pkg_version codex-desktop &>/dev/null; then
       run_linux_pkg_upgrade "codex-desktop" "codex-desktop" "$curr_v" "$t_start"
     else
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "v${curr_v} (self-managed)" "$dur"
-      record_result "codex-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur"
+      record_result "codex-desktop" "DESKTOP" "SKIPPED" "v${curr_v} (self-managed)" "$dur" \
+        "Codex Desktop is not installed through a supported package channel here; it auto-updates itself"
     fi
   fi
 
@@ -2788,15 +3150,20 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
     log_card_start "Hermes Desktop UI (hermes-desktop)" "desktop"
     t_start="$(now_ns)"
     if [[ $IS_WINDOWS -eq 1 && "$hermes_desk_v" != "Available" ]]; then
-      log_step "Detected Windows Hermes Desktop MSIX (v${hermes_desk_v})"
+      # `--desktop` runs without Section 1, so classify here as well.
+      hermes_kind="${hermes_kind:-$(hermes_install_kind 2>/dev/null || echo msix)}"
+      log_step "Detected Windows Hermes Desktop package (v${hermes_desk_v})"
+      log_step "Update owner: $(hermes_update_owner_action "$hermes_kind")"
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "MSIX v${hermes_desk_v} (Store/AppInstaller)" "$dur"
-      record_result "hermes-desktop" "DESKTOP" "SKIPPED" "MSIX v${hermes_desk_v}" "$dur"
+      record_result "hermes-desktop" "DESKTOP" "SKIPPED" "$(hermes_update_owner_action "$hermes_kind")" "$dur" \
+        "the Hermes Desktop app on Windows is a signed Store/App Installer package; its files are owned by that package, not by a git checkout"
     else
       log_step "Built/launched on demand via 'hermes desktop' from core hermes-agent checkout"
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "Bundled with 'hermes' core" "$dur"
-      record_result "hermes-desktop" "DESKTOP" "SKIPPED" "Bundled w/ hermes" "$dur"
+      record_result "hermes-desktop" "DESKTOP" "SKIPPED" "Rebuild with 'hermes update', then launch 'hermes desktop'" "$dur" \
+        "the desktop UI is built from the hermes-agent checkout, so the 'hermes' CLI step above rebuilds it; it has no separate updater"
     fi
   fi
 fi
@@ -2819,7 +3186,8 @@ if [[ $DO_CLEANUP -eq 1 && ("$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "clean"
       uv_sz="$(dir_size_human "$uv_cache_dir")"
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "uv not installed (${uv_sz} leftover at uv/cache)" "$dur"
-      record_result "clean-uv" "CLEAN" "SKIPPED" "uv missing (${uv_sz})" "$dur"
+      record_result "clean-uv" "CLEAN" "SKIPPED" "uv missing (${uv_sz})" "$dur" \
+        "the uv binary is not installed, so its cache cannot be pruned (${uv_sz} still sits in the cache directory)"
     elif [[ $DRY_RUN -eq 1 ]]; then
       uv_sz="$(dir_size_human "$uv_cache_dir")"
       dur="$(elapsed_since "$t_start")"
@@ -3027,7 +3395,8 @@ if [[ $DO_CLEANUP -eq 1 && ("$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "clean"
     dur="$(elapsed_since "$t_start")"
     if [[ $repos_checked -eq 0 ]]; then
       log_card_end "SKIPPED" "No tracked git repos found" "$dur"
-      record_result "clean-git" "CLEAN" "SKIPPED" "None found" "$dur"
+      record_result "clean-git" "CLEAN" "SKIPPED" "Nothing to do; clone ~/CoWork-OS or ~/Orkas to include them" "$dur" \
+        "neither ~/CoWork-OS nor ~/Orkas is a git checkout, so there is nothing to garbage-collect"
     elif [[ $DRY_RUN -eq 1 ]]; then
       log_card_end "UP TO DATE" "Checked ${repos_checked} repo(s)" "$dur"
       record_result "clean-git" "CLEAN" "UP TO DATE" "${repos_checked} checked" "$dur"
@@ -3101,7 +3470,8 @@ if [[ $DO_CLEANUP -eq 1 && ("$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "clean"
     else
       dur="$(elapsed_since "$t_start")"
       log_card_end "SKIPPED" "Requires active sudo for package cache" "$dur"
-      record_result "clean-dnf" "CLEAN" "SKIPPED" "Needs sudo" "$dur"
+      record_result "clean-dnf" "CLEAN" "SKIPPED" "Run 'aiup -C -S' to pre-authenticate sudo, then retry" "$dur" \
+        "cleaning the system package cache needs root and no active sudo session was available (run 'aiup -C -S' to pre-authenticate)"
     fi
   fi
 
@@ -3182,17 +3552,22 @@ types = sys.argv[7].split(sep) if sys.argv[7] else []
 statuses = sys.argv[8].split(sep) if sys.argv[8] else []
 details = sys.argv[9].split(sep) if sys.argv[9] else []
 durations = sys.argv[10].split(sep) if sys.argv[10] else []
+reasons = sys.argv[18].split(sep) if len(sys.argv) > 18 and sys.argv[18] else []
 
 results = []
-for n, t, s, d, dur in zip(names, types, statuses, details, durations):
+for i, (n, t, s, d, dur) in enumerate(zip(names, types, statuses, details, durations)):
     if n:
-        results.append({
+        row = {
             "target": n,
             "scope": t,
             "status": s,
             "details": d,
             "duration": dur,
-        })
+        }
+        reason = reasons[i] if i < len(reasons) else ""
+        if reason:
+            row["reason"] = reason
+        results.append(row)
 
 summary = {
     "version": sys.argv[1],
@@ -3220,7 +3595,8 @@ print(json.dumps(summary, indent=2))
     "$(printf "%s__AIUP_SEP__" "${REPORT_STATUS[@]:-}")" \
     "$(printf "%s__AIUP_SEP__" "${REPORT_DETAILS[@]:-}")" \
     "$(printf "%s__AIUP_SEP__" "${REPORT_DURATIONS[@]:-}")" \
-    "$count_uptodate" "$count_updated" "$count_cleaned" "$count_cached" "$count_avail" "$count_skipped" "$count_failed"
+    "$count_uptodate" "$count_updated" "$count_cleaned" "$count_cached" "$count_avail" "$count_skipped" "$count_failed" \
+    "$(printf "%s__AIUP_SEP__" "${REPORT_REASONS[@]:-}")"
   [[ $count_failed -gt 0 ]] && exit 1
   exit 0
 fi
@@ -3275,6 +3651,27 @@ summary_footer="  ${BOLD}Total:${RESET} ${#REPORT_NAMES[@]} items  │  ${GREEN}
 [[ $count_skipped -gt 0 ]] && summary_footer+="  │  ${GRAY}${count_skipped} skipped${RESET}"
 [[ $count_failed -gt 0 ]] && summary_footer+="  │  ${RED}${count_failed} failed${RESET}"
 echo -e "${summary_footer}\n"
+
+# Why a step was skipped, in words. The dashboard row only has room for a
+# status badge, so the reasons (and what to do next) are listed here once.
+if [[ $count_skipped -gt 0 ]]; then
+  echo -e "${BOLD}${GRAY}⊘ Skipped — why, and what to do${RESET}"
+  wrap_width=100
+  [[ "$(tput cols 2>/dev/null || echo 0)" =~ ^[0-9]+$ ]] && wrap_width="$(tput cols 2>/dev/null)"
+  (( wrap_width < 40 )) && wrap_width=100
+  for i in "${!REPORT_NAMES[@]}"; do
+    [[ "${REPORT_STATUS[$i]}" == "SKIPPED" ]] || continue
+    reason="${REPORT_REASONS[$i]:-}"
+    [[ -z "$reason" ]] && reason="No reason recorded"
+    echo -e "  ${GRAY}•${RESET} ${BOLD}${REPORT_NAMES[$i]}${RESET} ${DIM}(${REPORT_TYPES[$i]})${RESET}"
+    printf '      %-5s %s\n' "Why:" "$(printf '%s\n' "$reason" | fold -s -w "$((wrap_width - 14))" | sed -e 's/[[:space:]]*$//' | sed 's/^/             /' | sed '1s/^             //')"
+    detail="${REPORT_DETAILS[$i]:-}"
+    if [[ -n "$detail" && "$detail" != "$reason" ]]; then
+      printf '      %-5s %s\n' "Next:" "$(printf '%s\n' "$detail" | fold -s -w "$((wrap_width - 14))" | sed -e 's/[[:space:]]*$//' | sed 's/^/             /' | sed '1s/^             //')"
+    fi
+  done
+  echo ""
+fi
 
 # Desktop Notification (if in active GUI session)
 if [[ $SELF_ONLY -eq 0 && $IS_LINUX -eq 1 ]] && command -v notify-send &>/dev/null && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then

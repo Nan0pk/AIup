@@ -47,6 +47,46 @@
   Total: 4 items  │  1 up-to-date  │  1 updated  │  1 cleaned  │  1 available
 ```
 
+### Why was something skipped?
+
+A `SKIPPED` status always says *why*, and what to do when that is a different
+thing. The card prints the cause inline, the dashboard shows the short form,
+and the run ends with a consolidated block:
+
+```text
+┌── ◈ [CLI] Hermes Agent (hermes)
+  │   ↳ Detected a packaged Hermes install (no source checkout)
+  │   ↳ Update owner: Open Hermes Desktop > Settings > About > check for updates, or update it from the Microsoft Store
+  └── ⊘ [SKIPPED] v2026.7946.591.0 (package-managed) [0.0s]
+
+  │   ↳ Why:  this Hermes came from the Microsoft Store and only the Store can
+  │           replace its package files; 'hermes update' refuses (exit 2) by design
+  │   ↳ Next: Open Hermes Desktop > Settings > About > check for updates, or
+  │           update it from the Microsoft Store
+...
+⊘ Skipped — why, and what to do
+  • hermes (CLI)
+      Why:  this Hermes came from the Microsoft Store and only the Store can
+            replace its package files; 'hermes update' refuses (exit 2) by design
+      Next: Open Hermes Desktop > Settings > About > check for updates, or
+            update it from the Microsoft Store
+```
+
+Machine-readable runs carry it too: `results[]` rows whose `status` is
+`SKIPPED` gain a `reason` field (and `FAILED` rows use it for the underlying
+error). Rows that were fine carry no `reason` key at all rather than an empty
+one, so consumers can test for presence.
+
+```json
+{ "target": "hermes", "scope": "CLI", "status": "SKIPPED",
+  "details": "Open Hermes Desktop > Settings > About > check for updates, or update it from the Microsoft Store",
+  "duration": "0.0s",
+  "reason": "this Hermes came from the Microsoft Store and only the Store can replace its package files; 'hermes update' refuses (exit 2) by design" }
+```
+
+A skip never makes a run exit non-zero — only `FAILED` does. If every target is
+skipped, the exit code is `0`.
+
 ---
 
 ## ⚡ Quick Install
@@ -97,7 +137,7 @@ Installs `aiup` and `uai` into `~/.local/bin/` along with Bash and Zsh autocompl
 | **Xiaomi Mimocode** | `mimo` | Runs `mimo upgrade` (skips under `-c`) |
 | **Kilo Agent** | `kilo` | Runs `kilo upgrade` (skips under `-c`) |
 | **Goose CLI** | `goose` | Runs `goose update` (skips under `-c`) |
-| **Hermes Agent** | `hermes` | Supports native `--check` (`hermes update --check`) and `--yes --no-gateway-restart` |
+| **Hermes Agent** | `hermes` | Dispatches on install shape: a **source checkout** runs `hermes update --check` / `hermes update --yes --no-gateway-restart` (closing Windows venv holders first and restarting a stopped gateway after); a **Microsoft Store** or **sideloaded MSIX** package is *skipped with a reason*, because only the Store / Windows App Installer may replace its files |
 | **Python uv Tools** | `uv-tools` | Checks PyPI JSON under `-c`; runs `uv tool upgrade --all` in update mode |
 | **Python pip AI Tools** | `pip-ai` | Checks PyPI JSON for installed tracked AI tools (`graphifyy`, `headroom`, `honcho-ai`, `aider-chat`, `open-webui`, `llm`, `huggingface-hub`, `litellm`, `browser-use`, `mcp`, `pydantic-ai`, `claude-agent-sdk`, `openai-agents`, `crewai`, `smolagents`) and upgrades via `pip` |
 | **NPM AI Globals** | `npm-globals` | Checks `npm view <pkg> version`, upgrades outdated non-symlinked globals (`command-code`, `@qwen-code/qwen-code`, `cline`, `@google/gemini-cli`, `@github/copilot`, `@openai/codex`, `@anthropic-ai/claude-code`, `opencode-ai`, `@kilocode/cli`, `@mariozechner/pi-coding-agent`) |
@@ -117,7 +157,7 @@ Installs `aiup` and `uai` into `~/.local/bin/` along with Bash and Zsh autocompl
 | **Codex Desktop** | `codex-desktop` | Windows/Linux/macOS desktop app detection (`OpenAI.Codex` MSIX / `app.asar` / `dnf` / `apt`) |
 | **CoWork-OS Desktop** | `cowork-os` | Protects dirty trees (optional `--force-git` stash/pop), pulls `origin/main`, runs `npm install && npm run build` |
 | **Orkas Desktop** | `orkas` | Protects dirty trees (optional `--force-git` stash/pop), pulls upstream, syncs `npm install` |
-| **Hermes Desktop UI** | `hermes-desktop` | Tracks availability alongside `hermes` CLI and Windows Hermes MSIX |
+| **Hermes Desktop UI** | `hermes-desktop` | Reported, never updated directly: the Windows Store/MSIX build belongs to the package owner, and a source build is rebuilt by the `hermes` step (`hermes desktop`) |
 
 ### 🧹 Housekeeping & System Debloat
 | Module | Target ID | Action |
