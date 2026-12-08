@@ -24,6 +24,14 @@ function Assert-True {
   }
 }
 
+# Invoke-RestMethod preserves a BOM in script text passed through the pipeline.
+# ASCII also lets Windows PowerShell 5.1 read a local copy without a BOM.
+$installerPath = Join-Path $RootDir 'install.ps1'
+$installerText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($installerPath))
+Assert-True 'install.ps1 is ASCII without a BOM for local and piped execution' (
+  $installerText.StartsWith('#Requires', [StringComparison]::Ordinal) -and $installerText -notmatch '[^\x00-\x7F]'
+)
+
 # 1. Native self-update and Windows launcher dispatch without Bash.
 $parseErrors = $null
 $launcherAst = [System.Management.Automation.Language.Parser]::ParseFile($AiupPs1, [ref]$null, [ref]$parseErrors)
