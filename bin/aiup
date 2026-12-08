@@ -1420,23 +1420,31 @@ hermes_stop_windows_holders() {
 # Bring back only what we stopped. Leaving a machine's bot offline because an
 # updater closed its gateway is worse than the update; conversely, starting a
 # gateway the user never ran would be an unasked-for side effect.
+#
+# `hermes gateway` has no `start` subcommand (only run/restart/stop/status/
+# install/uninstall), so `restart` is the one to call: it installs the service
+# when needed and starts it detached. Verify with `gateway status` rather than
+# trusting the exit code, because restart also succeeds as a no-op.
 hermes_resume_after_update() {
   local hb
-  [[ $IS_WINDOWS -eq 1 ]] || return 0
   if [[ $HERMES_STOPPED_GATEWAY -eq 1 ]]; then
     hb="$(resolve_bin hermes 2>/dev/null || true)"
     if [[ -n "$hb" ]]; then
       log_step "Bringing the Hermes gateway back on the updated code..."
-      if "$hb" gateway start </dev/null >/dev/null 2>&1 || "$hb" gateway restart </dev/null >/dev/null 2>&1; then
+      "$hb" gateway restart </dev/null >/dev/null 2>&1 || true
+      if "$hb" gateway status </dev/null 2>/dev/null | grep -qiE 'is running|running \('; then
         log_step "Hermes gateway is running again"
       else
-        log_step "Gateway did not come back on its own; run 'hermes gateway start'"
+        log_step "Gateway did not come back on its own; run 'hermes gateway restart', or 'hermes gateway run' to watch it in the foreground"
       fi
     fi
   fi
   if [[ $HERMES_STOPPED_DESKTOP -eq 1 ]]; then
     log_step "Reopen Hermes Desktop to pick up the updated build"
   fi
+  # Clear the record so a later Hermes pass in this run cannot resume twice.
+  HERMES_STOPPED_GATEWAY=0
+  HERMES_STOPPED_DESKTOP=0
   return 0
 }
 
@@ -2409,10 +2417,12 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
             log_card_end "UP TO DATE" "Verified (exit 0)" "$dur"
             record_result "hermes" "CLI" "UP TO DATE" "Verified" "$dur"
           fi
-          # On Windows the gateways were paused by Hermes for the update; bring
-          # them back on the new code instead of leaving the machine dark.
-          hermes_resume_after_update
         fi
+        # Whatever happened above -- updated, already current, refused, or
+        # failed -- we may have closed the user's gateway before starting.
+        # Leaving the machine dark because an update did not pan out is worse
+        # than the update itself, so this runs on every path.
+        hermes_resume_after_update
         ;;
 
       *)
@@ -2447,6 +2457,12 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
               record_result "hermes" "CLI" "UP TO DATE" "Up to date" "$dur"
             fi
           else
+            # Same Windows hazard as the source branch: an unrecognized shape
+            # may still be a source tree Hermes knows how to retarget, and its
+            # updater will die on a locked venv just the same.
+            if [[ $IS_WINDOWS -eq 1 ]]; then
+              hermes_stop_windows_holders || true
+            fi
             log_step "Applying update (hermes update --yes --no-gateway-restart)..."
             rc=0; { output="$(capture_progress 4 "$hermes_bin" update --yes --no-gateway-restart)" || rc=$?; } 4>&1
             dur="$(elapsed_since "$t_start")"
@@ -2466,6 +2482,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
               log_card_end "UP TO DATE" "Verified (exit 0)" "$dur"
               record_result "hermes" "CLI" "UP TO DATE" "Verified" "$dur"
             fi
+            hermes_resume_after_update
           fi
         fi
         ;;
@@ -3158,11 +3175,22 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       # `--desktop` runs without Section 1, so classify here as well.
       hermes_kind="${hermes_kind:-$(hermes_install_kind 2>/dev/null || echo msix)}"
       log_step "Detected Windows Hermes Desktop package (v${hermes_desk_v})"
-      log_step "Update owner: $(hermes_update_owner_action "$hermes_kind")"
-      dur="$(elapsed_since "$t_start")"
-      log_card_end "SKIPPED" "MSIX v${hermes_desk_v} (Store/AppInstaller)" "$dur"
-      record_result "hermes-desktop" "DESKTOP" "SKIPPED" "$(hermes_update_owner_action "$hermes_kind")" "$dur" \
-        "the Hermes Desktop app on Windows is a signed Store/App Installer package; its files are owned by that package, not by a git checkout"
+      if hermes_checkout_dir >/dev/null 2>&1; then
+        # A source checkout AND a packaged Desktop is a normal setup, and then
+        # the two are updated by different owners. Say which is which instead
+        # of implying the package owns the checkout too.
+        log_step "Update owner: the packaged UI via the Store/App Installer; the CLI via 'hermes update'"
+        dur="$(elapsed_since "$t_start")"
+        log_card_end "SKIPPED" "MSIX v${hermes_desk_v} (package-owned UI)" "$dur"
+        record_result "hermes-desktop" "DESKTOP" "SKIPPED" "Update the UI from the Store/App Installer" "$dur" \
+          "the Hermes Desktop app is a signed package owned by the Store/App Installer; your separate source checkout (updated by the 'hermes' step) only builds the UI on demand and cannot replace this package"
+      else
+        log_step "Update owner: $(hermes_update_owner_action "$hermes_kind")"
+        dur="$(elapsed_since "$t_start")"
+        log_card_end "SKIPPED" "MSIX v${hermes_desk_v} (Store/AppInstaller)" "$dur"
+        record_result "hermes-desktop" "DESKTOP" "SKIPPED" "$(hermes_update_owner_action "$hermes_kind")" "$dur" \
+          "the Hermes Desktop app on Windows is a signed Store/App Installer package; its files are owned by that package, not by a git checkout"
+      fi
     else
       log_step "Built/launched on demand via 'hermes desktop' from core hermes-agent checkout"
       dur="$(elapsed_since "$t_start")"

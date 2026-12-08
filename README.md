@@ -137,7 +137,7 @@ Installs `aiup` and `uai` into `~/.local/bin/` along with Bash and Zsh autocompl
 | **Xiaomi Mimocode** | `mimo` | Runs `mimo upgrade` (skips under `-c`) |
 | **Kilo Agent** | `kilo` | Runs `kilo upgrade` (skips under `-c`) |
 | **Goose CLI** | `goose` | Runs `goose update` (skips under `-c`) |
-| **Hermes Agent** | `hermes` | Dispatches on install shape: a **source checkout** runs `hermes update --check` / `hermes update --yes --no-gateway-restart` (closing Windows venv holders first and restarting a stopped gateway after); a **Microsoft Store** or **sideloaded MSIX** package is *skipped with a reason*, because only the Store / Windows App Installer may replace its files |
+| **Hermes Agent** | `hermes` | Dispatches on install shape: a **source checkout** runs `hermes update --check` / `hermes update --yes --no-gateway-restart`; a **Microsoft Store** or **sideloaded MSIX** package is *skipped with a reason*, because only the Store / Windows App Installer may replace its files. On Windows the venv holders are closed first (Desktop, gateway, any `hermes` REPL — never Meta's unrelated `hermes.exe`) and a gateway that was running is restarted afterwards via `hermes gateway restart`, **on every outcome including a failed update**, so a failed run never leaves the host offline |
 | **Python uv Tools** | `uv-tools` | Checks PyPI JSON under `-c`; runs `uv tool upgrade --all` in update mode |
 | **Python pip AI Tools** | `pip-ai` | Checks PyPI JSON for installed tracked AI tools (`graphifyy`, `headroom`, `honcho-ai`, `aider-chat`, `open-webui`, `llm`, `huggingface-hub`, `litellm`, `browser-use`, `mcp`, `pydantic-ai`, `claude-agent-sdk`, `openai-agents`, `crewai`, `smolagents`) and upgrades via `pip` |
 | **NPM AI Globals** | `npm-globals` | Checks `npm view <pkg> version`, upgrades outdated non-symlinked globals (`command-code`, `@qwen-code/qwen-code`, `cline`, `@google/gemini-cli`, `@github/copilot`, `@openai/codex`, `@anthropic-ai/claude-code`, `opencode-ai`, `@kilocode/cli`, `@mariozechner/pi-coding-agent`) |
@@ -157,7 +157,7 @@ Installs `aiup` and `uai` into `~/.local/bin/` along with Bash and Zsh autocompl
 | **Codex Desktop** | `codex-desktop` | Windows/Linux/macOS desktop app detection (`OpenAI.Codex` MSIX / `app.asar` / `dnf` / `apt`) |
 | **CoWork-OS Desktop** | `cowork-os` | Protects dirty trees (optional `--force-git` stash/pop), pulls `origin/main`, runs `npm install && npm run build` |
 | **Orkas Desktop** | `orkas` | Protects dirty trees (optional `--force-git` stash/pop), pulls upstream, syncs `npm install` |
-| **Hermes Desktop UI** | `hermes-desktop` | Reported, never updated directly: the Windows Store/MSIX build belongs to the package owner, and a source build is rebuilt by the `hermes` step (`hermes desktop`) |
+| **Hermes Desktop UI** | `hermes-desktop` | Reported, never updated directly: a Windows Store/MSIX build belongs to the package owner, and a source build is rebuilt by the `hermes` step. If you have **both** (packaged UI + source CLI) the skip reason names the two separate owners rather than implying the package covers both |
 
 ### 🧹 Housekeeping & System Debloat
 | Module | Target ID | Action |
