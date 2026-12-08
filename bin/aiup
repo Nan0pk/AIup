@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 ORIGINAL_ARGS=("$@")
 
 # Detect Operating System & Architecture (preserve Windows $env:OS for child processes)
@@ -147,6 +147,54 @@ to_posix_path() {
     printf '%s\n' "$p"
   fi
 }
+
+# How many terminal columns a string occupies.
+#
+# printf's %-Ns and ${#x} count *characters*, not columns, so any double-width
+# glyph (🚀 is one character and two columns) shifts everything after it and
+# boxes come out ragged. There is no reliable pure-bash width function: byte
+# arithmetic cannot tell ✔ (3 bytes, 1 column) from 🚀 (4 bytes, 2 columns),
+# so use the Python we already require and fall back to a byte estimate only
+# if it is somehow unavailable.
+_display_width_cache=""
+display_width() {
+  local text="$1" out
+  if [[ ${#PYTHON_CMD[@]} -gt 0 ]]; then
+    out="$("${PYTHON_CMD[@]}" -c '
+import sys, unicodedata
+s = sys.argv[1]
+width = 0
+for ch in s:
+    if unicodedata.combining(ch) or ch == "\u200d":
+        continue
+    width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+print(width)
+' "$text" 2>/dev/null)"
+    if [[ "$out" =~ ^[0-9]+$ ]]; then
+      printf '%s' "$out"
+      return 0
+    fi
+  fi
+  # Fallback: assume every non-ASCII byte belongs to a 4-byte, 2-column glyph.
+  local bytes multi
+  bytes="$(printf '%s' "$text" | LC_ALL=C wc -c | tr -d ' ')"
+  multi="$(printf '%s' "$text" | LC_ALL=C tr -d '\000-\177' | LC_ALL=C wc -c | tr -d ' ')"
+  printf '%s' "$(( bytes - (multi / 2) ))"
+}
+
+# Pad a string to N display columns, for boxed banners.
+pad_display() {
+  local text="$1" target="$2" width
+  width="$(display_width "$text")"
+  printf '%s' "$text"
+  while (( width < target )); do
+    printf ' '
+    (( width++ )) || true
+  done
+}
+
+# Lowercase without ${x,,}: macOS still ships bash 3.2 and the smoke job
+# there runs this script, where the substitution is a hard "bad substitution".
 
 to_native_path() {
   local p="$1"
@@ -314,8 +362,8 @@ resolve_bin() {
 
 usage() {
   echo -e "${BOLD}${CYAN}╭──────────────────────────────────────────────────────────────╮${RESET}"
-  echo -e "${BOLD}${CYAN}│${RESET}  ${BOLD}⚡ AIUP${RESET} — Universal AI Harness & Desktop App Updater     ${BOLD}${CYAN}│${RESET}"
-  echo -e "${BOLD}${CYAN}│${RESET}  ${DIM}Version ${VERSION}  •  https://github.com/Nan0pk/AIup${RESET}           ${BOLD}${CYAN}│${RESET}"
+  echo -e "${BOLD}${CYAN}│${RESET}  ${BOLD}$(pad_display "⚡ AIUP — Universal AI Harness & Desktop App Updater" 60)${RESET}${BOLD}${CYAN}│${RESET}"
+  echo -e "${BOLD}${CYAN}│${RESET}  $(pad_display "Version ${VERSION}  •  https://github.com/Nan0pk/AIup" 60)${BOLD}${CYAN}│${RESET}"
   echo -e "${BOLD}${CYAN}╰──────────────────────────────────────────────────────────────╯${RESET}"
   echo ""
   echo -e "${BOLD}USAGE:${RESET}"
@@ -546,10 +594,13 @@ record_result() {
       echo -e "  ${DIM}│${RESET}   ${GRAY}↳ Next:${RESET} ${LIGHT_GRAY}${detail}${RESET}"
     fi
   fi
+  # Whatever happened, this card is finished; let its blank line out now.
+  log_card_close
 }
 
 log_card_start() {
   [[ "$OUTPUT_FORMAT" == "json" ]] && return
+  log_card_close
   local title="$1"
   local type="$2"
   if [[ "$type" == "cli" ]]; then
@@ -586,7 +637,20 @@ log_card_end() {
     *)                 badge="${CYAN}• [${status}]${RESET}" ;;
   esac
 
-  echo -e "  ${DIM}└──${RESET} ${badge} ${detail} ${GRAY}[${dur}]${RESET}\n"
+  echo -e "  ${DIM}└──${RESET} ${badge} ${detail} ${GRAY}[${dur}]${RESET}"
+  # The blank line that closes a card belongs *after* any "why" note, so a
+  # skipped step does not butt against the next card. log_card_end leaves it
+  # pending and record_result flushes it once the explanation is printed.
+  CARD_PENDING_BLANK=1
+}
+
+# Close a card's block: print the pending blank line, if any.
+log_card_close() {
+  [[ "$OUTPUT_FORMAT" == "json" ]] && return 0
+  if [[ "${CARD_PENDING_BLANK:-0}" -eq 1 ]]; then
+    echo ""
+    CARD_PENDING_BLANK=0
+  fi
 }
 
 # Drain the full stream even when only a few lines are printed.
@@ -1235,8 +1299,6 @@ get_linux_pkg_version() {
   return 1
 }
 
-# Lowercase without ${x,,}: macOS still ships bash 3.2 and the smoke job
-# there runs this script, where the substitution is a hard "bad substitution".
 lower() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
@@ -1342,6 +1404,29 @@ hermes_update_owner_action() {
     msix)  echo "Apply the update from Hermes Desktop (Settings > About) or from Windows App Installer" ;;
     *)     echo "Install the source version with install.ps1 if you want aiup to update it" ;;
   esac
+}
+
+# Not every Hermes build accepts every `update` flag: `--no-gateway-restart`
+# and `--keep-stash` were both added after the command shipped, and an older
+# checkout rejects them with argparse's "unrecognized arguments" and exit 2.
+# Pass only what this build actually advertises, so version skew degrades to
+# a plain update instead of a failed one.
+_hermes_update_help=""
+hermes_update_flags() {
+  local want
+  if [[ -z "$_hermes_update_help" ]]; then
+    _hermes_update_help="$("$1" update --help 2>&1 </dev/null || true)"
+  fi
+  # --yes has been there from the start; ask for it only if help failed badly
+  want="--yes"
+  [[ "$_hermes_update_help" == *--no-gateway-restart* ]] && want+=" --no-gateway-restart"
+  printf '%s\n' "$want"
+}
+
+# Is this output argparse rejecting our flags (as opposed to Hermes refusing to
+# update)? Both exit 2, so the message is the only thing that separates them.
+hermes_is_argparse_error() {
+  printf '%s\n' "$1" | grep -qiE "unrecognized arguments|invalid choice|no such option|error: argument"
 }
 
 # Last line of an updater's output that actually says something. Used as the
@@ -2312,15 +2397,17 @@ fi
 
 if [[ $SELF_ONLY -eq 0 && "$OUTPUT_FORMAT" != "json" ]]; then
   echo -e "\n${BOLD}${CYAN}╭──────────────────────────────────────────────────────────────╮${RESET}"
+  # Pad by display width, not character count: the leading emoji is two
+  # columns wide but printf counts it as one, which skews the right border.
   if [[ "$MODE_LABEL" == "check" ]]; then
     banner_txt="🔍 [CHECK MODE] Non-mutating scan (${FILTER_TYPE})..."
-    printf "${BOLD}${CYAN}│${RESET}  ${YELLOW}%-56s${RESET}  ${BOLD}${CYAN}│${RESET}\n" "$banner_txt"
+    printf "${BOLD}${CYAN}│${RESET}  ${YELLOW}%s${RESET}  ${BOLD}${CYAN}│${RESET}\n" "$(pad_display "$banner_txt" 58)"
   elif [[ "$MODE_LABEL" == "clean" ]]; then
     banner_txt="🧹 [CLEANUP MODE] Housekeeping & System Debloat..."
-    printf "${BOLD}${CYAN}│${RESET}  ${BLUE}%-56s${RESET}  ${BOLD}${CYAN}│${RESET}\n" "$banner_txt"
+    printf "${BOLD}${CYAN}│${RESET}  ${BLUE}%s${RESET}  ${BOLD}${CYAN}│${RESET}\n" "$(pad_display "$banner_txt" 58)"
   else
     banner_txt="🚀 [UPDATE MODE] Syncing AI Harnesses & Desktop Apps..."
-    printf "${BOLD}${CYAN}│${RESET}  ${BOLD}%-56s${RESET}  ${BOLD}${CYAN}│${RESET}\n" "$banner_txt"
+    printf "${BOLD}${CYAN}│${RESET}  ${BOLD}%s${RESET}  ${BOLD}${CYAN}│${RESET}\n" "$(pad_display "$banner_txt" 58)"
   fi
   echo -e "${BOLD}${CYAN}╰──────────────────────────────────────────────────────────────╯${RESET}\n"
 fi
@@ -2393,8 +2480,20 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
             record_result "hermes" "CLI" "UP TO DATE" "Up to date" "$dur"
           fi
         else
-          log_step "Updating Hermes dependencies and core engine (hermes update --yes --no-gateway-restart)..."
-          rc=0; { output="$(capture_progress 4 "$hermes_bin" update --yes --no-gateway-restart)" || rc=$?; } 4>&1
+          # Ask this build which flags it knows; older checkouts predate
+          # --no-gateway-restart and reject it with exit 2.
+          hermes_flags="$(hermes_update_flags "$hermes_bin")"
+          log_step "Updating Hermes dependencies and core engine (hermes update ${hermes_flags})..."
+          # shellcheck disable=SC2086  # intentional word splitting of the flag list
+          rc=0; { output="$(capture_progress 4 "$hermes_bin" update $hermes_flags)" || rc=$?; } 4>&1
+          if [[ $rc -eq 2 ]] && hermes_is_argparse_error "$output"; then
+            # A stale aiup against a stale hermes: drop the optional flag and
+            # retry rather than reporting a version skew as a refusal.
+            log_step "This Hermes build does not accept one of those flags; retrying with --yes only..."
+            rc=0; { output="$(capture_progress 4 "$hermes_bin" update --yes)" || rc=$?; } 4>&1
+            # Hermes was already updated once by the retry, so keep the banner honest
+            hermes_flags="--yes (retried)"
+          fi
           dur="$(elapsed_since "$t_start")"
           if [[ $rc -eq 2 ]]; then
             # Exit 2 is Hermes' "not a source install / cannot update in place"
@@ -2463,8 +2562,14 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "cli" ]]; then
             if [[ $IS_WINDOWS -eq 1 ]]; then
               hermes_stop_windows_holders || true
             fi
-            log_step "Applying update (hermes update --yes --no-gateway-restart)..."
-            rc=0; { output="$(capture_progress 4 "$hermes_bin" update --yes --no-gateway-restart)" || rc=$?; } 4>&1
+            hermes_flags="$(hermes_update_flags "$hermes_bin")"
+            log_step "Applying update (hermes update ${hermes_flags})..."
+            # shellcheck disable=SC2086  # intentional word splitting of the flag list
+            rc=0; { output="$(capture_progress 4 "$hermes_bin" update $hermes_flags)" || rc=$?; } 4>&1
+            if [[ $rc -eq 2 ]] && hermes_is_argparse_error "$output"; then
+              log_step "This Hermes build does not accept one of those flags; retrying with --yes only..."
+              rc=0; { output="$(capture_progress 4 "$hermes_bin" update --yes)" || rc=$?; } 4>&1
+            fi
             dur="$(elapsed_since "$t_start")"
             if [[ $rc -eq 2 ]]; then
               reason="$(last_meaningful_line "$output")"
@@ -3636,7 +3741,8 @@ fi
 
 # Text Mode Summary Dashboard
 echo -e "${BOLD}${CYAN}╭────────────────────────────────────────────────────────────────────────────────────────╮${RESET}"
-echo -e "${BOLD}${CYAN}│${RESET}  ${BOLD}📊 Sync Summary Dashboard${RESET}                                                            ${BOLD}${CYAN}│${RESET}"
+# 90-column dashboard: 2 spaces + title padded to 86 + border.
+echo -e "${BOLD}${CYAN}│${RESET}  ${BOLD}$(pad_display "📊 Sync Summary Dashboard" 86)${RESET}${BOLD}${CYAN}│${RESET}"
 echo -e "${BOLD}${CYAN}├─────────────────────┬────────────┬────────────────────┬────────────────────────┬───────┤${RESET}"
 printf "${BOLD}${CYAN}│${RESET} %-19s │ %-10s │ %-18s │ %-22s │ %-5s ${BOLD}${CYAN}│${RESET}\n" "Target" "Scope" "Status" "Details" "Time"
 echo -e "${BOLD}${CYAN}├─────────────────────┼────────────┼────────────────────┼────────────────────────┼───────┤${RESET}"
@@ -3664,15 +3770,21 @@ for i in "${!REPORT_NAMES[@]}"; do
   [[ "$type" == "DESKTOP" ]] && type_badge="${MAGENTA}${type}${RESET}"
   [[ "$type" == "CLEAN" ]] && type_badge="${BLUE}${type}${RESET}"
 
-  pad_type=$(( 10 - ${#type} ))
-  pad_status=$(( 18 - ${#status_plain} ))
+  # Pad against the *visible* width of the plain text, then print the coloured
+  # badge and the spaces separately. `printf %*s` measures characters, so a
+  # badge like "✔ UPDATED" (one character, two columns) left every row two
+  # columns short of the borders -- the ragged dashboard in the bug report.
+  pad_type=$(( 10 - $(display_width "$type") ))
+  pad_status=$(( 18 - $(display_width "$status_plain") ))
   [[ $pad_type -lt 0 ]] && pad_type=0
   [[ $pad_status -lt 0 ]] && pad_status=0
+  printf -v pad_type_sp %*s "$pad_type" ""
+  printf -v pad_status_sp %*s "$pad_status" ""
 
-  printf "${BOLD}${CYAN}│${RESET} %-19s │ %b%*s │ %b%*s │ %-22s │ %-5s ${BOLD}${CYAN}│${RESET}\n" \
+  printf "${BOLD}${CYAN}│${RESET} %-19s │ %b%s │ %b%s │ %-22s │ %-5s ${BOLD}${CYAN}│${RESET}\n" \
     "${name:0:19}" \
-    "$type_badge" "$pad_type" "" \
-    "$status_badge" "$pad_status" "" \
+    "$type_badge" "$pad_type_sp" \
+    "$status_badge" "$pad_status_sp" \
     "${detail:0:22}" "$dur"
 done
 
