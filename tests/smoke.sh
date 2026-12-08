@@ -258,6 +258,81 @@ print(f"{toks[0]}|{toks[1]}|{toks[2]}")
 ')"
 assert_eq "winget parser extracts installed|available|source" "3.8.1|4.0.0|winget" "$winget_parsed_avail"
 
+# 12. SKIPPED results explain themselves (text + JSON), and the Hermes update
+#     owner is classified from the real Store/MSIX package identities.
+skip_json="$("$AIUP" -c -o clean-git --json 2>/dev/null || true)"
+skip_status="$(printf '%s' "$skip_json" | json_field 'results.0.status')"
+skip_reason="$(printf '%s' "$skip_json" | json_field 'results.0.reason')"
+if [[ "$skip_status" == "SKIPPED" ]]; then
+  if [[ -n "$skip_reason" ]]; then
+    echo "PASS: JSON SKIPPED row carries a reason"
+    ((PASS++)) || true
+  else
+    echo "FAIL: JSON SKIPPED row has no reason" >&2
+    ((FAIL++)) || true
+  fi
+else
+  echo "PASS: skip-reason JSON check skipped (clean-git not skipped on host)"
+  ((PASS++)) || true
+fi
+
+skip_text="$("$AIUP" -c -o clean-git --no-color 2>/dev/null || true)"
+if printf '%s' "$skip_text" | grep -q "Why:"; then
+  echo "PASS: text SKIPPED result prints a Why line"
+  ((PASS++)) || true
+elif [[ "$skip_status" != "SKIPPED" ]]; then
+  echo "PASS: skip-reason text check skipped (nothing skipped on host)"
+  ((PASS++)) || true
+else
+  echo "FAIL: text SKIPPED result printed no Why line" >&2
+  ((FAIL++)) || true
+fi
+
+# The summary section must list each skip with its cause (not just a count).
+if printf '%s' "$skip_text" | grep -q "Skipped — why, and what to do"; then
+  echo "PASS: summary has a dedicated skip-reason block"
+  ((PASS++)) || true
+elif [[ "$skip_status" != "SKIPPED" ]]; then
+  echo "PASS: summary skip block check skipped (nothing skipped on host)"
+  ((PASS++)) || true
+else
+  echo "FAIL: summary missing skip-reason block" >&2
+  ((FAIL++)) || true
+fi
+
+# Hermes helpers: portable lowercase (bash 3.2 has no ${x,,}) and package
+# classification against the two real Appx identities.
+# awk, not sed: BSD sed (macOS) has no \\| address delimiter, so a sed-based
+# extraction silently produces nothing there and the helpers never load.
+smoke_extract_fn() {
+  awk -v h="$1() {" 'index($0, h) == 1 { on = 1 } on { print } on && /^}/ { exit }' "$AIUP"
+}
+hermes_helpers=""
+for _fn in lower hermes_home_dir hermes_checkout_dir hermes_package hermes_install_kind hermes_package_version; do
+  hermes_helpers+="$(smoke_extract_fn "$_fn")"$'\n'
+done
+hermes_kind_out="$(HERMES_HELPERS="$hermes_helpers" bash -c '
+set -uo pipefail
+IS_WINDOWS=1
+HOME="'"$(mktemp -d)"'"
+LOCALAPPDATA_DIR="$HOME/AppData/Local"
+to_posix_path() { printf "%s\\n" "$1"; }
+resolve_bin() { return 1; }
+eval "$HERMES_HELPERS"
+ensure_appx_cache() { _APPX_CACHE="$MOCK_APPX"; return 0; }
+out=""
+for MOCK_APPX in \
+  "NousResearchInc.HermesAgent_sznbd6dv1j3v4|2026.7946.591.0" \
+  "NousResearch.HermesBundled_e60prshbsznhj|2026.6864.2132.0" \
+  "Microsoft.365Copilot_8wekyb3d8bbwe|1.0"; do
+  out="$out$(hermes_install_kind || echo none)/$(hermes_package_version || echo none) "
+done
+lower "MiXeD-CaSe"
+printf "|%s" "$out"
+')"
+assert_eq "lower() is portable and Hermes kinds classify correctly" \
+  "mixed-case|store/2026.7946.591.0 msix/2026.6864.2132.0 none/none " "$hermes_kind_out"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 [[ $FAIL -eq 0 ]]
