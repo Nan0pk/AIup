@@ -333,6 +333,43 @@ printf "|%s" "$out"
 assert_eq "lower() is portable and Hermes kinds classify correctly" \
   "mixed-case|store/2026.7946.591.0 msix/2026.6864.2132.0 none/none " "$hermes_kind_out"
 
+# The gateway we closed before updating must come back even when the update
+# itself fails or is refused -- otherwise a failed update leaves the host off
+# the air. Also assert we only drive subcommands the real CLI has: there is no
+# `hermes gateway start`, only run/restart/stop/status/install/uninstall.
+hermes_tmp="$(mktemp -d)"
+mkdir -p "$hermes_tmp/bin"
+cat > "$hermes_tmp/bin/hermes" <<'FAKE_HERMES'
+#!/bin/sh
+case "$1 $2" in
+  "gateway restart") echo restart >> "$HERMES_CALL_LOG"; echo "ok"; exit 0 ;;
+  "gateway start")   echo BAD_SUBCOMMAND >> "$HERMES_CALL_LOG"; exit 2 ;;
+  "gateway status")  echo "✓ Gateway is running (systemd)"; exit 0 ;;
+esac
+exit 0
+FAKE_HERMES
+chmod +x "$hermes_tmp/bin/hermes"
+
+hermes_gw_out="$(HERMES_TMP="$hermes_tmp" AIUP_PATH="$AIUP" bash -c '
+set -uo pipefail
+export HERMES_CALL_LOG="$HERMES_TMP/calls.log"; : > "$HERMES_CALL_LOG"
+export PATH="$HERMES_TMP/bin:$PATH"
+HERMES_STOPPED_GATEWAY=0
+HERMES_STOPPED_DESKTOP=0
+log_step() { :; }
+resolve_bin() { printf "%s\n" "$HERMES_TMP/bin/hermes"; }
+eval "$(awk -v h="hermes_resume_after_update() {" '"'"'index($0,h)==1{on=1} on{print} on&&/^}/{exit}'"'"' "$AIUP_PATH")"
+hermes_resume_after_update                      # nothing stopped: must be a no-op
+noop_calls="$(wc -l < "$HERMES_CALL_LOG" | tr -d " ")"
+HERMES_STOPPED_GATEWAY=1                        # gateway was closed pre-update
+hermes_resume_after_update
+echo "noop=${noop_calls} restarted=$(grep -c restart "$HERMES_CALL_LOG") flags=${HERMES_STOPPED_GATEWAY}${HERMES_STOPPED_DESKTOP}"
+grep -q BAD_SUBCOMMAND "$HERMES_CALL_LOG" && echo "USED_NONEXISTENT_SUBCOMMAND" || true
+' 2>&1)"
+assert_eq "resume restarts a stopped gateway only, with a real subcommand" \
+  "noop=0 restarted=1 flags=00" "$hermes_gw_out"
+rm -rf "$hermes_tmp"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 [[ $FAIL -eq 0 ]]
