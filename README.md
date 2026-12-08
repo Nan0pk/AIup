@@ -4,7 +4,84 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)]()
 [![Shell](https://img.shields.io/badge/shell-bash%20%7C%20PowerShell-4EAA25.svg)]()
 
-> Unified CLI + desktop updater and post-sync cache debloat utility tailored for local AI runtimes across **Windows** (PowerShell / CMD / Git Bash + `winget` / `pip` / `npm` / `uv`), **Linux** (`dnf` / `apt` / `pacman` / AppImage), and **macOS**.
+> One command to update every local AI tool you have — CLI agents, desktop apps, and the caches they leave behind — on **Windows**, **Linux**, and **macOS**.
+
+---
+
+## 🚀 Quick Start
+
+### 1. Install
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/Nan0pk/AIup/main/install.ps1 | iex
+```
+
+**Linux / macOS / Git Bash**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Nan0pk/AIup/main/install.sh | bash
+```
+
+Or from a clone: `.\install.ps1` on Windows, `./install.sh` everywhere else.
+
+### 2. Run
+
+```bash
+aiup                 # Update everything, then debloat caches
+aiup -c              # Dry run: show what would change, touch nothing
+aiup -l              # Inventory: what's installed, at which versions
+```
+
+`uai` is an identical alias — type whichever is faster.
+
+---
+
+## 🛠️ Commands
+
+| Command | What it does |
+| :--- | :--- |
+| `aiup` | Update all CLI harnesses and desktop apps, then run housekeeping |
+| `aiup -c` | **Dry run.** Query every version source, change nothing |
+| `aiup -C` | Housekeeping and cache debloat only |
+| `aiup -c -C` | Dry-run housekeeping — shows how much is reclaimable |
+| `aiup --no-clean` | Update only, skip the debloat pass |
+| `aiup -l` | Version dashboard for everything detected |
+| `aiup -l --json` | Same inventory as JSON |
+| `aiup --self-update` | Update AIup itself, then exit |
+
+### Targeting and filtering
+
+```bash
+aiup --cli                 # CLI harnesses only
+aiup --desktop             # Desktop apps only
+aiup -o zcode,claude       # Run only these targets
+aiup -s cowork-os          # Run everything except this one
+aiup --json                # Machine-readable results (see below)
+```
+
+### Elevation and git
+
+```bash
+aiup -S                    # Pre-authenticate sudo once, then run unattended
+aiup --no-sudo             # Never prompt; skip privileged steps
+aiup --force-git           # Stash dirty checkouts, pull/build, then pop the stash
+```
+
+Normal update runs first check for a newer AIup and re-launch themselves with
+the original arguments if there is one. That applies to installer-managed
+copies in `~/.local/bin`; `-l`, `-c`, and `-C` skip the self-update. If the
+startup check fails, AIup still runs your targets and reports its own failure
+in the summary.
+
+Interactive runs show elapsed time, the latest output, and how long the active
+updater has been quiet on one rolling line. Redirected output prints a bounded
+preview; `--json` prints only the result.
+
+---
+
+## 📊 What a run looks like
 
 ```text
 ╭──────────────────────────────────────────────────────────────╮
@@ -47,16 +124,18 @@
   Total: 4 items  │  1 up-to-date  │  1 updated  │  1 cleaned  │  1 available
 ```
 
-### Why was something skipped?
+---
 
-A `SKIPPED` status always says *why*, and what to do when that is a different
-thing. The card prints the cause inline, the dashboard shows the short form,
-and the run ends with a consolidated block:
+## 🤔 Why was something skipped?
+
+A `SKIPPED` status always says *why* — and what to do about it when that differs
+from the cause. The card prints it inline, and the run ends with a consolidated
+block:
 
 ```text
 ┌── ◈ [CLI] Hermes Agent (hermes)
   │   ↳ Detected a packaged Hermes install (no source checkout)
-  │   ↳ Update owner: Open Hermes Desktop > Settings > About > check for updates, or update it from the Microsoft Store
+  │   ↳ Update owner: Open Hermes Desktop > Settings > About > check for updates
   └── ⊘ [SKIPPED] v2026.7946.591.0 (package-managed) [0.0s]
 
   │   ↳ Why:  this Hermes came from the Microsoft Store and only the Store can
@@ -72,10 +151,8 @@ and the run ends with a consolidated block:
             update it from the Microsoft Store
 ```
 
-Machine-readable runs carry it too: `results[]` rows whose `status` is
-`SKIPPED` gain a `reason` field (and `FAILED` rows use it for the underlying
-error). Rows that were fine carry no `reason` key at all rather than an empty
-one, so consumers can test for presence.
+JSON runs carry it too — `SKIPPED` and `FAILED` rows gain a `reason`, and healthy
+rows omit the key entirely rather than emitting an empty string:
 
 ```json
 { "target": "hermes", "scope": "CLI", "status": "SKIPPED",
@@ -84,158 +161,84 @@ one, so consumers can test for presence.
   "reason": "this Hermes came from the Microsoft Store and only the Store can replace its package files; 'hermes update' refuses (exit 2) by design" }
 ```
 
-A skip never makes a run exit non-zero — only `FAILED` does. If every target is
-skipped, the exit code is `0`.
-
----
-
-## ⚡ Quick Install
-
-### Windows (PowerShell)
-
-From a local clone:
-
-```powershell
-.\install.ps1
-```
-
-Or install remotely from GitHub:
-
-```powershell
-irm https://raw.githubusercontent.com/Nan0pk/AIup/main/install.ps1 | iex
-```
-
-Installs `aiup` and `uai` (`.ps1`, `.cmd`, and POSIX core) into `%USERPROFILE%\.local\bin`, adds it to your User `PATH`, and configures PowerShell tab completion. Run `aiup --self-update` from PowerShell or Command Prompt to update AIup using only built-in Windows PowerShell. Inventory and target updates use [Git for Windows](https://gitforwindows.org/) (Git Bash), and some checks require Python 3.
-
-### Linux / macOS / Git Bash
-
-From a local clone:
-
-```bash
-./install.sh
-```
-
-Or install remotely from GitHub:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Nan0pk/AIup/main/install.sh | bash
-```
-
-Installs `aiup` and `uai` into `~/.local/bin/` along with Bash and Zsh autocompletion.
+A skip never makes a run exit non-zero — only `FAILED` does, so a machine where
+every target is skipped still exits `0`.
 
 ---
 
 ## 🎯 Supported Engines & Applications
 
 ### ◈ CLI Harnesses & Agents
+
 | Harness | Target ID | Behavior |
 | :--- | :--- | :--- |
-| **Google Antigravity** | `agy` | Runs `agy update` (skips under `-c`, no native `--check`) |
-| **Claude Code** | `claude` | Runs `claude update` (skips under `-c`, no native `--check`) |
-| **OpenAI Codex** | `codex` | Runs `codex update`, diffs pre/post version (skips under `-c`) |
-| **OpenCode CLI** | `opencode` | Runs `opencode upgrade` (skips under `-c`) |
-| **Xiaomi Mimocode** | `mimo` | Runs `mimo upgrade` (skips under `-c`) |
-| **Kilo Agent** | `kilo` | Runs `kilo upgrade` (skips under `-c`) |
-| **Goose CLI** | `goose` | Runs `goose update` (skips under `-c`) |
-| **Hermes Agent** | `hermes` | Dispatches on install shape: a **source checkout** runs `hermes update --check` / `hermes update --yes --no-gateway-restart`; a **Microsoft Store** or **sideloaded MSIX** package is *skipped with a reason*, because only the Store / Windows App Installer may replace its files. On Windows the venv holders are closed first (Desktop, gateway, any `hermes` REPL — never Meta's unrelated `hermes.exe`) and a gateway that was running is restarted afterwards via `hermes gateway restart`, **on every outcome including a failed update**, so a failed run never leaves the host offline |
+| **Google Antigravity** | `agy` | Runs `agy update` (skipped under `-c`, no native `--check`) |
+| **Claude Code** | `claude` | Runs `claude update` (skipped under `-c`, no native `--check`) |
+| **OpenAI Codex** | `codex` | Runs `codex update`, diffs pre/post version (skipped under `-c`) |
+| **Hermes Agent** | `hermes` | Dispatches on install shape: a **source checkout** runs `hermes update --check` / `hermes update --yes --no-gateway-restart`; a **Microsoft Store** or **sideloaded MSIX** package is *skipped with a reason*, since only the Store / Windows App Installer may replace its files. On Windows the venv holders are closed first (Desktop, gateway, any `hermes` REPL — never Meta's unrelated `hermes.exe`), and a gateway that was running is restarted afterwards via `hermes gateway restart` **on every outcome, including a failed update**, so a failed run never leaves the host offline |
+| **OpenCode CLI** | `opencode` | Runs `opencode upgrade` (skipped under `-c`) |
+| **Xiaomi Mimocode** | `mimo` | Runs `mimo upgrade` (skipped under `-c`) |
+| **Kilo Agent** | `kilo` | Runs `kilo upgrade` (skipped under `-c`) |
+| **Goose CLI** | `goose` | Runs `goose update` (skipped under `-c`) |
 | **Python uv Tools** | `uv-tools` | Checks PyPI JSON under `-c`; runs `uv tool upgrade --all` in update mode |
-| **Python pip AI Tools** | `pip-ai` | Checks PyPI JSON for installed tracked AI tools (`graphifyy`, `headroom`, `honcho-ai`, `aider-chat`, `open-webui`, `llm`, `huggingface-hub`, `litellm`, `browser-use`, `mcp`, `pydantic-ai`, `claude-agent-sdk`, `openai-agents`, `crewai`, `smolagents`) and upgrades via `pip` |
-| **NPM AI Globals** | `npm-globals` | Checks `npm view <pkg> version`, upgrades outdated non-symlinked globals (`command-code`, `@qwen-code/qwen-code`, `cline`, `@google/gemini-cli`, `@github/copilot`, `@openai/codex`, `@anthropic-ai/claude-code`, `opencode-ai`, `@kilocode/cli`, `@mariozechner/pi-coding-agent`) |
-| **Ollama Runtime** | `ollama` | Checks `winget` (`Ollama.Ollama`) on Windows, Homebrew on macOS, or the installed DNF/APT package on Linux (standalone installs check GitHub) |
-| **LM Studio CLI** | `lms` | Inspects `lms` / LM Studio (`ElementLabs.LMStudio` via `winget` on Windows; self-managed on Linux) |
+| **Python pip AI Tools** | `pip-ai` | Checks PyPI for installed tracked tools (`graphifyy`, `aider-chat`, `open-webui`, `llm`, `litellm`, `browser-use`, `pydantic-ai`, `claude-agent-sdk`, `openai-agents`, `crewai`, `smolagents`, `huggingface-hub`, `mcp`, `headroom`, `honcho-ai`) and upgrades via `pip` |
+| **NPM AI Globals** | `npm-globals` | Checks `npm view <pkg> version` and upgrades outdated non-symlinked globals (`@google/gemini-cli`, `cline`, `@openai/codex`, `@anthropic-ai/claude-code`, `opencode-ai`, `@kilocode/cli`, `@github/copilot`, `@qwen-code/qwen-code`, `@mariozechner/pi-coding-agent`, `command-code`) |
+| **Ollama Runtime** | `ollama` | `winget` on Windows (`Ollama.Ollama`), Homebrew on macOS, the DNF/APT package on Linux; standalone installs check GitHub |
+| **LM Studio CLI** | `lms` | Inspects `lms` / LM Studio (`ElementLabs.LMStudio` via `winget` on Windows; self-managed elsewhere) |
 
 ### ❖ Desktop AI Apps & Workspaces
+
 | Application | Target ID | Behavior |
 | :--- | :--- | :--- |
-| **ChatGPT Desktop** | `chatgpt` | Windows: `winget` (`OpenAI.ChatGPT`) / Store MSIX • Linux: `dnf` / `apt` / Flatpak • macOS: `ChatGPT.app` |
-| **OpenCode Desktop** | `opencode-desktop` | Windows: `winget` or `latest.yml` + SHA-512 NSIS `/S` • Linux: SHA-512 verified `.rpm`, `.deb`, or `.AppImage` |
+| **ChatGPT Desktop** | `chatgpt` | Windows: `winget` (`OpenAI.ChatGPT`) or Store MSIX • Linux: `dnf` / `apt` / Flatpak • macOS: `ChatGPT.app` |
+| **OpenCode Desktop** | `opencode-desktop` | Windows: `winget`, or `latest.yml` + SHA-512 verified NSIS `/S` • Linux: SHA-512 verified `.rpm`, `.deb`, or `.AppImage` |
 | **AionUi Workspace** | `aionui` | Windows: `winget` (`iOfficeAI.AionUi`) or `app.asar` vs GitHub • Linux: DNF/APT for installed packages, GitHub release check for standalone copies |
-| **Antigravity IDE** | `antigravity-desktop` | Inspects local `app.asar` or upgrades via `winget` / `dnf` / `apt` when package-managed |
+| **Antigravity IDE** | `antigravity-desktop` | Reads local `app.asar`, or upgrades via `winget` / `dnf` / `apt` when package-managed |
 | **ZCode Desktop** | `zcode` | Windows: `winget` (`ZhipuAI.ZCode`) or `zai-org/ZCode` check • Linux: `dnf` / `apt` / `app.asar` / AppImage vs `zai-org/ZCode` |
-| **Microsoft Copilot** | `copilot` | Windows: `winget` (`Microsoft.365Copilot` / `Microsoft.Copilot`) & MSIX • Linux: `gh extension upgrade gh-copilot` |
+| **Microsoft Copilot** | `copilot` | Windows: `winget` (`Microsoft.365Copilot` / `Microsoft.Copilot`) and MSIX • Linux: `gh extension upgrade gh-copilot` |
 | **Claude Desktop** | `claude-desktop` | Windows: `winget` (`Anthropic.Claude`) • Linux: `dnf` / `apt` / `app.asar` |
-| **Codex Desktop** | `codex-desktop` | Windows/Linux/macOS desktop app detection (`OpenAI.Codex` MSIX / `app.asar` / `dnf` / `apt`) |
+| **Codex Desktop** | `codex-desktop` | Detects `OpenAI.Codex` MSIX, `app.asar`, or `dnf` / `apt` installs |
 | **CoWork-OS Desktop** | `cowork-os` | Protects dirty trees (optional `--force-git` stash/pop), pulls `origin/main`, runs `npm install && npm run build` |
 | **Orkas Desktop** | `orkas` | Protects dirty trees (optional `--force-git` stash/pop), pulls upstream, syncs `npm install` |
-| **Hermes Desktop UI** | `hermes-desktop` | Reported, never updated directly: a Windows Store/MSIX build belongs to the package owner, and a source build is rebuilt by the `hermes` step. If you have **both** (packaged UI + source CLI) the skip reason names the two separate owners rather than implying the package covers both |
+| **Hermes Desktop UI** | `hermes-desktop` | Reported, never updated directly: a Windows Store/MSIX build belongs to the package owner, and a source build is rebuilt by the `hermes` step. If you have **both** (packaged UI + source CLI), the skip reason names the two separate owners rather than implying the package covers both |
 
 ### 🧹 Housekeeping & System Debloat
+
 | Module | Target ID | Action |
 | :--- | :--- | :--- |
 | **Python uv Cache** | `clean-uv` | Prunes dangling wheels/venvs (`uv cache prune`); scans `~/.cache/uv` or `%LOCALAPPDATA%\uv\cache` |
-| **NPM Cache & Logs** | `clean-npm` | Resolves `npm config get cache`, purges `_logs/*`, and runs `npm cache verify` |
-| **Python Pip Cache** | `clean-pip` | Runs `pip cache info` under `-c` and `pip cache purge` in clean/update mode |
-| **Installer Packages** | `clean-installers` | Removes cached OpenCode (`.rpm`/`.deb`/Windows pending) and ZCode (`@zcodedesktop-updater/installer.exe`) installers once installed version >= cached version |
-| **Git Housekeeping** | `clean-git` | Runs `git gc --auto` on local checkouts (`~/CoWork-OS`, `~/Orkas`), reporting only when objects pack |
+| **NPM Cache & Logs** | `clean-npm` | Resolves `npm config get cache`, clears `_logs/*`, runs `npm cache verify` |
+| **Python Pip Cache** | `clean-pip` | `pip cache info` under `-c`, `pip cache purge` in update/clean mode |
+| **Installer Packages** | `clean-installers` | Removes cached OpenCode (`.rpm`/`.deb`/Windows pending) and ZCode (`@zcodedesktop-updater/installer.exe`) installers once the installed version is at least the cached one |
+| **Git Housekeeping** | `clean-git` | Runs `git gc --auto` on local checkouts (`~/CoWork-OS`, `~/Orkas`), reporting only when objects actually pack |
 | **Electron Archives** | `clean-electron` | Prunes `~/.cache/electron` or `%LOCALAPPDATA%\electron\Cache` `*.zip` archives older than 7 days |
-| **DNF / APT Cache** | `clean-dnf` | Runs `sudo dnf clean packages` or `sudo apt-get autoclean` if sudo session is active (`SKIPPED` without root) |
-| **Crashpad Dumps** | `clean-dumps` | Deletes `*.dmp` files older than 7 days in `~/.config`/`~/.cache` (Linux) or `CrashDumps`, `Crashpad`, `~/.zcode/v2/crash`, `~/.gemini/antigravity-cli/crashes` (Windows) |
-
----
-
-## 🛠️ CLI Usage
-
-```bash
-# Update everything (CLI + Desktop apps) followed by housekeeping
-aiup
-uai
-
-# Non-mutating check (scans versions, PyPI/npm/winget/DNF/APT/GitHub, and cache sizes without changes)
-aiup -c
-
-# Housekeeping & cache debloat only
-aiup -C
-aiup -c -C             # Dry-run housekeeping scan (safe regardless of flag order)
-
-# Fast update skipping housekeeping
-aiup --no-clean
-
-# Sudo handling (Linux/macOS)
-aiup --self-update     # Update AIup only, then exit
-aiup -S                # Pre-authenticate sudo upfront (if safe) for unattended sync
-aiup --no-sudo         # Never prompt for elevation
-
-# Inventory & targeted execution
-aiup -l                # Dashboard of detected versions
-aiup -l --json         # JSON inventory
-aiup --desktop         # Desktop targets only
-aiup -o zcode,claude   # Run specific targets only
-aiup -s cowork-os      # Skip specific targets
-aiup --force-git       # Stash uncommitted git changes, pull/build, then pop stash
-```
-
-Normal update runs check for a newer AIup version first and resume with the original arguments after installing it. The self-update applies to installer-managed copies in `~/.local/bin`. Inventory, check, and cleanup-only runs skip it. If the startup check fails, AIup still attempts the selected target updates and includes its own failure in the summary.
-
-Interactive updates show elapsed time, the latest output, and how long the active updater has been quiet on one rolling line. Redirected output shows a bounded preview, and `--json` prints only the result.
-
+| **DNF / APT Cache** | `clean-dnf` | `sudo dnf clean packages` or `sudo apt-get autoclean` when a sudo session is already active (skipped, with a reason, without root) |
+| **Crash Dumps** | `clean-dumps` | Prunes crash dumps older than 7 days from Chromium/Electron `Crashpad` folders |
 
 ---
 
 ## 🛡️ Safety & Architecture
 
-- **Non-Mutating Dry-Run (`-c`)**: Self-updater CLIs lacking `--check` are explicitly skipped during `-c` rather than run silently; git workspaces use read-only `ls-remote`; PyPI/npm/`winget`/DNF/APT/GitHub checks never modify files.
-- **Cryptographic Package Verification**: Downloads for OpenCode Desktop verify SHA-512 against upstream `latest-linux.yml` / `latest.yml` (plus `rpm -K --nosignature` on RPM).
-- **Zero External JSON Dependency**: Uses `jq` when present and falls back cleanly to Python's standard library `json` module across Windows, Linux, and macOS.
-- **Honest Failure & Time Reporting**: Drains piped output cleanly (no `SIGPIPE` aborts), checks real exit codes, records elapsed durations after actual downloads/builds finish, and exits `1` when any step reports `FAILED`.
+- **Non-mutating dry run (`-c`)** — self-updater CLIs that lack a `--check` are explicitly skipped rather than run silently; git workspaces use read-only `ls-remote`; PyPI/npm/`winget`/DNF/APT/GitHub lookups never modify files.
+- **Cryptographic package verification** — OpenCode Desktop downloads verify SHA-512 against upstream `latest-linux.yml` / `latest.yml`, plus `rpm -K --nosignature` on RPM.
+- **No external JSON dependency** — uses `jq` when present and falls back to Python's standard library `json` module on every platform.
+- **Honest failure and timing** — drains piped output cleanly (no `SIGPIPE` aborts), checks real exit codes, records elapsed time after downloads and builds finish, and exits `1` when any step reports `FAILED`.
+- **Read-only checks** — version detection never runs an updater just to ask what version you have.
 
 ---
 
 ## 🧪 Tests
 
-GitHub Actions runs the Bash smoke tests on Linux and the PowerShell/CMD launcher
-smoke tests on Windows for pull requests and pushes to `main`. These checks do
-not verify live updates or macOS behavior.
-
-Linux / macOS / Git Bash:
+GitHub Actions runs the Bash smoke suite on **Linux and macOS** and the
+PowerShell/CMD launcher suite on **Windows**, for every pull request and push to
+`main`. These are non-mutating checks: they do not perform live updates.
 
 ```bash
-./tests/smoke.sh
+./tests/smoke.sh          # Linux / macOS / Git Bash
 ```
 
-Windows PowerShell:
-
 ```powershell
-.\tests\smoke.ps1
+.\tests\smoke.ps1         # Windows PowerShell
 ```
 
 ---
