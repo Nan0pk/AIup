@@ -1241,6 +1241,11 @@ lower() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
+# Same reason as lower(): ${x^^} is bash 4+, and macOS ships 3.2.
+upper() {
+  printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
+}
+
 # ── Hermes Agent (NousResearch) ──────────────────────────────────────────────
 # Hermes ships three different shapes on Windows, and each has a DIFFERENT
 # update owner. `hermes update` is only correct for the first:
@@ -2842,7 +2847,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
         record_result "opencode-desktop" "DESKTOP" "SKIPPED" "Install the vendor package, or use the AppImage" "$dur" \
           "no RPM, DEB, or AppImage install was detected (version '${curr_v}', arch ${ARCH}, pkg manager ${PKG_MGR}), so there is nothing AIup can replace"
       else
-        log_step "Inspecting local ${linux_pkg_type^^} installation (v${curr_v})..."
+        log_step "Inspecting local $(upper "$linux_pkg_type") installation (v${curr_v})..."
         log_step "Querying OpenCode release manifest (latest-linux.yml)..."
         yml_data=$(curl -fsSL --connect-timeout 4 https://github.com/anomalyco/opencode/releases/latest/download/latest-linux.yml 2>/dev/null || true)
         latest_tag=""
@@ -2920,7 +2925,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
             if [[ $need_download -eq 0 ]]; then
               download_ok=1
             else
-              log_step "Downloading ${linux_pkg_type^^} package from ${pkg_url}..."
+              log_step "Downloading $(upper "$linux_pkg_type") package from ${pkg_url}..."
               pkg_tmp="${pkg_cache}.part"
               if curl -fL --connect-timeout 5 -o "$pkg_tmp" "$pkg_url" 2>&1 | stream_progress 2; then
                 mv -f "$pkg_tmp" "$pkg_cache"
@@ -2953,7 +2958,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
                 log_card_end "FAILED" "Downloaded package failed integrity check" "$dur"
                 record_result "opencode-desktop" "DESKTOP" "FAILED" "Bad checksum" "$dur"
               else
-                log_step "Installing verified ${linux_pkg_type^^} package (v${latest_tag})..."
+                log_step "Installing verified $(upper "$linux_pkg_type") package (v${latest_tag})..."
                 inst_rc=0
                 if [[ "$linux_pkg_type" == "rpm" ]]; then
                   run_privileged "OpenCode Desktop RPM installation" rpm -U "$pkg_cache" 2>&1 | stream_progress 4 may-prompt || inst_rc=$?
@@ -2969,10 +2974,10 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
                   cmd_hint="sudo rpm -U ${pkg_cache}"
                   [[ "$linux_pkg_type" == "deb" ]] && cmd_hint="sudo dpkg -i ${pkg_cache}"
                   log_card_end "CACHED" "Run: ${cmd_hint}" "$dur"
-                  record_result "opencode-desktop" "DESKTOP" "CACHED" "${linux_pkg_type^^} ready" "$dur"
+                  record_result "opencode-desktop" "DESKTOP" "CACHED" "$(upper "$linux_pkg_type") ready" "$dur"
                 else
-                  log_card_end "FAILED" "${linux_pkg_type^^} install exited ${inst_rc}" "$dur"
-                  record_result "opencode-desktop" "DESKTOP" "FAILED" "${linux_pkg_type^^} error (${inst_rc})" "$dur"
+                  log_card_end "FAILED" "$(upper "$linux_pkg_type") install exited ${inst_rc}" "$dur"
+                  record_result "opencode-desktop" "DESKTOP" "FAILED" "$(upper "$linux_pkg_type") error (${inst_rc})" "$dur"
                 fi
               fi
             else
@@ -3656,18 +3661,27 @@ echo -e "${summary_footer}\n"
 # status badge, so the reasons (and what to do next) are listed here once.
 if [[ $count_skipped -gt 0 ]]; then
   echo -e "${BOLD}${GRAY}⊘ Skipped — why, and what to do${RESET}"
-  wrap_width=100
-  [[ "$(tput cols 2>/dev/null || echo 0)" =~ ^[0-9]+$ ]] && wrap_width="$(tput cols 2>/dev/null)"
-  (( wrap_width < 40 )) && wrap_width=100
+  # tput fails (and prints nothing) when stdout is not a terminal, which is
+  # exactly the case in CI. Never let that empty value reach the arithmetic
+  # below: `fold -w -14` is an error, not a no-op.
+  wrap_width=0
+  if [[ -t 1 ]]; then
+    wrap_width="$(tput cols 2>/dev/null || true)"
+    [[ "$wrap_width" =~ ^[0-9]+$ ]] || wrap_width=0
+  fi
+  # Too narrow is worse than not wrapping at all.
+  (( wrap_width < 60 )) && wrap_width=100
+  wrap_text_col=$(( wrap_width - 14 ))
+  (( wrap_text_col < 20 )) && wrap_text_col=20
   for i in "${!REPORT_NAMES[@]}"; do
     [[ "${REPORT_STATUS[$i]}" == "SKIPPED" ]] || continue
     reason="${REPORT_REASONS[$i]:-}"
     [[ -z "$reason" ]] && reason="No reason recorded"
     echo -e "  ${GRAY}•${RESET} ${BOLD}${REPORT_NAMES[$i]}${RESET} ${DIM}(${REPORT_TYPES[$i]})${RESET}"
-    printf '      %-5s %s\n' "Why:" "$(printf '%s\n' "$reason" | fold -s -w "$((wrap_width - 14))" | sed -e 's/[[:space:]]*$//' | sed 's/^/             /' | sed '1s/^             //')"
+    printf '      %-5s %s\n' "Why:" "$(printf '%s\n' "$reason" | fold -s -w "$wrap_text_col" | sed -e 's/[[:space:]]*$//' | sed 's/^/             /' | sed '1s/^             //')"
     detail="${REPORT_DETAILS[$i]:-}"
     if [[ -n "$detail" && "$detail" != "$reason" ]]; then
-      printf '      %-5s %s\n' "Next:" "$(printf '%s\n' "$detail" | fold -s -w "$((wrap_width - 14))" | sed -e 's/[[:space:]]*$//' | sed 's/^/             /' | sed '1s/^             //')"
+      printf '      %-5s %s\n' "Next:" "$(printf '%s\n' "$detail" | fold -s -w "$wrap_text_col" | sed -e 's/[[:space:]]*$//' | sed 's/^/             /' | sed '1s/^             //')"
     fi
   done
   echo ""
