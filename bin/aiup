@@ -3687,12 +3687,11 @@ echo -e "${summary_footer}\n"
 
 # Why a step was skipped, in words. The dashboard row only has room for a
 # status badge, so the reasons (and what to do next) are listed here once.
-if [[ $count_skipped -gt 0 ]]; then
-  echo -e "${BOLD}${GRAY}⊘ Skipped — why, and what to do${RESET}"
+print_skip_reasons() {
+  local i reason detail wrap_width=0 wrap_text_col
   # tput fails (and prints nothing) when stdout is not a terminal, which is
   # exactly the case in CI. Never let that empty value reach the arithmetic
   # below: `fold -w -14` is an error, not a no-op.
-  wrap_width=0
   if [[ -t 1 ]]; then
     wrap_width="$(tput cols 2>/dev/null || true)"
     [[ "$wrap_width" =~ ^[0-9]+$ ]] || wrap_width=0
@@ -3701,6 +3700,7 @@ if [[ $count_skipped -gt 0 ]]; then
   (( wrap_width < 60 )) && wrap_width=100
   wrap_text_col=$(( wrap_width - 14 ))
   (( wrap_text_col < 20 )) && wrap_text_col=20
+  echo -e "${BOLD}${GRAY}⊘ Skipped — why, and what to do${RESET}"
   for i in "${!REPORT_NAMES[@]}"; do
     [[ "${REPORT_STATUS[$i]}" == "SKIPPED" ]] || continue
     reason="${REPORT_REASONS[$i]:-}"
@@ -3713,6 +3713,10 @@ if [[ $count_skipped -gt 0 ]]; then
     fi
   done
   echo ""
+}
+
+if [[ $count_skipped -gt 0 ]]; then
+  print_skip_reasons
 fi
 
 # Desktop Notification (if in active GUI session)
