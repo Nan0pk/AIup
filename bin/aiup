@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="1.3.1"
+VERSION="1.3.2"
 ORIGINAL_ARGS=("$@")
 
 # Detect Operating System & Architecture (preserve Windows $env:OS for child processes)
@@ -2514,84 +2514,134 @@ parallel_json_field() {
   run_py -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); r=d["results"][int(sys.argv[2])]; v=r.get(sys.argv[3], ""); print(v if isinstance(v,str) else "")' "$1" "$2" "$3" 2>/dev/null
 }
 
-run_parallel_batch() {
-  local batch_size="${#PARALLEL_BATCH[@]}" i target rc count row scope status details duration reason stderr_line
-  local -a pids=()
-  (( batch_size == 0 )) && return 0
-  if [[ "$OUTPUT_FORMAT" != "json" ]]; then
-    printf '%s\n' "  [parallel] Running up to $JOBS worker(s): ${PARALLEL_BATCH[*]}"
-  fi
-
-  for ((i=0; i<batch_size; i++)); do
-    target="${PARALLEL_BATCH[$i]}"
-    local -a child_args=(--only "$target" --json)
-    if [[ $DRY_RUN -eq 1 ]]; then child_args+=(--check); fi
-    if [[ "$target" == clean-* ]]; then child_args+=(--clean); else child_args+=(--no-clean); fi
-    [[ $NO_SUDO -eq 1 ]] && child_args+=(--no-sudo)
-    [[ $FORCE_GIT -eq 1 ]] && child_args+=(--force-git)
-    (
-      AIUP_PARALLEL_WORKER=1 bash "$AIUP_PARALLEL_ENGINE" "${child_args[@]}" \
-        >"$PARALLEL_TMP/$target.json" 2>"$PARALLEL_TMP/$target.stderr"
-      printf '%s\n' "$?" >"$PARALLEL_TMP/$target.rc"
-    ) &
-    pids+=("$!")
-  done
-  PARALLEL_ACTIVE_PIDS=("${pids[@]}")
-
-  for i in "${!pids[@]}"; do
-    wait "${pids[$i]}" 2>/dev/null || true
-  done
-  PARALLEL_ACTIVE_PIDS=()
-
-  # Collect in input order, never completion order. Each worker writes a
-  # separate JSON/stderr file, so output cannot interleave or corrupt results.
-  for ((i=0; i<batch_size; i++)); do
-    target="${PARALLEL_BATCH[$i]}"
-    rc="$(cat "$PARALLEL_TMP/$target.rc" 2>/dev/null || printf '127')"
-    count="$(parallel_json_count "$PARALLEL_TMP/$target.json" || true)"
-    if [[ "$count" =~ ^[0-9]+$ ]]; then
-      for ((row=0; row<count; row++)); do
-        scope="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" scope)"
-        status="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" status)"
-        details="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" details)"
-        duration="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" duration)"
-        reason="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" reason)"
-        record_result "$target" "${scope:-$(parallel_scope "$target")}" "$status" "$details" "${duration:-0.0s}" "$reason"
-      done
-      if (( count == 0 )) && [[ "$rc" != "0" ]]; then
-        stderr_line="$(last_meaningful_line "$(cat "$PARALLEL_TMP/$target.stderr" 2>/dev/null)")"
-        [[ -n "$stderr_line" ]] || stderr_line="Worker exited $rc without returning a target result."
-        record_result "$target" "$(parallel_scope "$target")" "FAILED" "Parallel worker exited $rc" "0.0s" "$stderr_line"
-      fi
-    else
+parallel_collect_target() {
+  local target="$1" rc count row scope status details duration reason stderr_line
+  rc="$(cat "$PARALLEL_TMP/$target.rc" 2>/dev/null || printf '127')"
+  count="$(parallel_json_count "$PARALLEL_TMP/$target.json" || true)"
+  if [[ "$count" =~ ^[0-9]+$ ]]; then
+    for ((row=0; row<count; row++)); do
+      scope="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" scope)"
+      status="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" status)"
+      details="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" details)"
+      duration="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" duration)"
+      reason="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" reason)"
+      record_result "$target" "${scope:-$(parallel_scope "$target")}" "$status" "$details" "${duration:-0.0s}" "$reason"
+    done
+    if (( count == 0 )) && [[ "$rc" != "0" ]]; then
       stderr_line="$(last_meaningful_line "$(cat "$PARALLEL_TMP/$target.stderr" 2>/dev/null)")"
-      [[ -n "$stderr_line" ]] || stderr_line="Worker returned invalid JSON (exit $rc)."
-      record_result "$target" "$(parallel_scope "$target")" "FAILED" "Parallel worker returned invalid results" "0.0s" "$stderr_line"
+      [[ -n "$stderr_line" ]] || stderr_line="Worker exited $rc without returning a target result."
+      record_result "$target" "$(parallel_scope "$target")" "FAILED" "Parallel worker exited $rc" "0.0s" "$stderr_line"
     fi
-  done
-
-  if [[ "$OUTPUT_FORMAT" != "json" ]]; then
-    printf '%s\n' "  [parallel] Finished batch: ${PARALLEL_BATCH[*]}"
+  else
+    stderr_line="$(last_meaningful_line "$(cat "$PARALLEL_TMP/$target.stderr" 2>/dev/null)")"
+    [[ -n "$stderr_line" ]] || stderr_line="Worker returned invalid JSON (exit $rc)."
+    record_result "$target" "$(parallel_scope "$target")" "FAILED" "Parallel worker returned invalid results" "0.0s" "$stderr_line"
   fi
-  PARALLEL_BATCH=()
+  [[ "$OUTPUT_FORMAT" == "json" ]] || printf '  [parallel] ✓ %s finished (%s/%s complete)\n' "$target" "$((PARALLEL_DONE + 1))" "$PARALLEL_TOTAL"
+}
+
+parallel_launch_target() {
+  local slot="$1" target="$2"
+  : >"$PARALLEL_TMP/$target.progress"
+  [[ "$OUTPUT_FORMAT" == "json" ]] || printf '  [parallel] ▶ %-8s · worker %s/%s\n' "$target" "$((slot + 1))" "$JOBS"
+  local -a child_args=(--only "$target" --json)
+  [[ $DRY_RUN -eq 1 ]] && child_args+=(--check)
+  [[ "$target" == clean-* ]] && child_args+=(--clean) || child_args+=(--no-clean)
+  [[ $NO_SUDO -eq 1 ]] && child_args+=(--no-sudo)
+  [[ $FORCE_GIT -eq 1 ]] && child_args+=(--force-git)
+  (
+    AIUP_PARALLEL_WORKER=1 AIUP_PROGRESS_FILE="$PARALLEL_TMP/$target.progress" \
+      bash "$AIUP_PARALLEL_ENGINE" "${child_args[@]}" \
+      >"$PARALLEL_TMP/$target.json" 2>"$PARALLEL_TMP/$target.stderr"
+    printf '%s\n' "$?" >"$PARALLEL_TMP/$target.rc"
+  ) &
+  PARALLEL_SLOT_PIDS[$slot]="$!"
+  PARALLEL_SLOT_TARGETS[$slot]="$target"
+  PARALLEL_SLOT_STARTED[$slot]=$SECONDS
+  PARALLEL_ACTIVE_PIDS+=("${PARALLEL_SLOT_PIDS[$slot]}")
+}
+
+parallel_show_progress() {
+  local slot target elapsed latest line="" fill i bar="" frame
+  local -a spinner=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+  [[ "$OUTPUT_FORMAT" == "json" ]] && return 0
+  frame=$((SECONDS % ${#spinner[@]}))
+  fill=$((PARALLEL_DONE * 16 / PARALLEL_TOTAL))
+  for ((i=0; i<16; i++)); do
+    if (( i < fill )); then bar+="${GREEN}━${RESET}"; else bar+="${DIM}╌${RESET}"; fi
+  done
+  for ((slot=0; slot<JOBS; slot++)); do
+    [[ -n "${PARALLEL_SLOT_PIDS[$slot]:-}" ]] || continue
+    target="${PARALLEL_SLOT_TARGETS[$slot]}"
+    elapsed=$((SECONDS - PARALLEL_SLOT_STARTED[$slot]))
+    latest="$(tail -n 1 "$PARALLEL_TMP/$target.progress" 2>/dev/null | tr '\r\n' '  ' | cut -c1-70)"
+    line+="${line:+  │  }${CYAN}${target}${RESET} ${elapsed}s${latest:+ · ${latest}}"
+  done
+  printf '  [parallel] %s %s/%s [%b]  %s\n' "${spinner[$frame]}" "$PARALLEL_DONE" "$PARALLEL_TOTAL" "$bar" "$line"
+}
+
+parallel_wait_pool() {
+  local finish_at="$1" slot pid target running now last_progress=0
+  while (( PARALLEL_DONE < finish_at )); do
+    running=" $(jobs -pr 2>/dev/null | tr '\n' ' ') "
+    for ((slot=0; slot<JOBS; slot++)); do
+      pid="${PARALLEL_SLOT_PIDS[$slot]:-}"
+      [[ -n "$pid" ]] || continue
+      if [[ "$running" != *" $pid "* ]]; then
+        wait "$pid" 2>/dev/null || true
+        target="${PARALLEL_SLOT_TARGETS[$slot]}"
+        parallel_collect_target "$target"
+        PARALLEL_DONE=$((PARALLEL_DONE + 1))
+        PARALLEL_SLOT_PIDS[$slot]=""
+        PARALLEL_SLOT_TARGETS[$slot]=""
+        if (( PARALLEL_NEXT < PARALLEL_TOTAL )); then
+          parallel_launch_target "$slot" "${PARALLEL_TARGETS[$PARALLEL_NEXT]}"
+          PARALLEL_NEXT=$((PARALLEL_NEXT + 1))
+        fi
+      fi
+    done
+    PARALLEL_ACTIVE_PIDS=()
+    for ((slot=0; slot<JOBS; slot++)); do
+      [[ -n "${PARALLEL_SLOT_PIDS[$slot]:-}" ]] && PARALLEL_ACTIVE_PIDS+=("${PARALLEL_SLOT_PIDS[$slot]}")
+    done
+    now=$SECONDS
+    if (( now > last_progress )); then parallel_show_progress; last_progress=$now; fi
+    (( PARALLEL_DONE >= finish_at )) && break
+    sleep 1
+  done
 }
 
 run_parallel_targets() {
-  local target
+  local target slot threshold
   local -a targets=(agy claude codex mimo kilo goose)
   PARALLEL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/aiup-parallel.XXXXXXXX")" || {
     record_result "parallel" "CLI" "FAILED" "Could not create temporary worker directory" "0.0s" \
       "AIup could not create a private temporary directory for parallel worker results. Check temporary-directory permissions and available disk space."
     return 1
   }
-  for target in "${targets[@]}"; do
-    should_run "$target" "cli" || continue
-    PARALLEL_BATCH+=("$target")
-    if (( ${#PARALLEL_BATCH[@]} >= JOBS )); then run_parallel_batch; fi
+  PARALLEL_TARGETS=()
+  for target in "${targets[@]}"; do should_run "$target" "cli" && PARALLEL_TARGETS+=("$target"); done
+  PARALLEL_TOTAL=${#PARALLEL_TARGETS[@]}
+  if (( PARALLEL_TOTAL == 0 )); then rm -rf "$PARALLEL_TMP"; PARALLEL_TMP=""; return 1; fi
+  PARALLEL_NEXT=0; PARALLEL_DONE=0
+  PARALLEL_SLOT_PIDS=(); PARALLEL_SLOT_TARGETS=(); PARALLEL_SLOT_STARTED=(); PARALLEL_ACTIVE_PIDS=()
+  [[ "$OUTPUT_FORMAT" == "json" ]] || printf '  [parallel] Worker pool · %s eligible updater(s), up to %s at once\n' "$PARALLEL_TOTAL" "$JOBS"
+  for ((slot=0; slot<JOBS && PARALLEL_NEXT<PARALLEL_TOTAL; slot++)); do
+    parallel_launch_target "$slot" "${PARALLEL_TARGETS[$PARALLEL_NEXT]}"
+    PARALLEL_NEXT=$((PARALLEL_NEXT + 1))
   done
-  run_parallel_batch
+  threshold=$(( (PARALLEL_TOTAL * 2 + 2) / 3 ))
+  parallel_wait_pool "$threshold"
+  return 0
+}
+
+finish_parallel_targets() {
+  local slot target
+  [[ -n "$PARALLEL_TMP" ]] || return 0
+  parallel_wait_pool "$PARALLEL_TOTAL"
   rm -rf "$PARALLEL_TMP"
   PARALLEL_TMP=""
+  PARALLEL_ACTIVE_PIDS=()
 }
 
 # ==============================================================================
@@ -3526,6 +3576,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
   fi
 fi
 
+finish_parallel_targets
+
 # ==============================================================================
 # SECTION 3: HOUSEKEEPING & SYSTEM DEBLOAT
 # ==============================================================================
@@ -3900,6 +3952,40 @@ for s in "${REPORT_STATUS[@]:-}"; do
   esac
 done
 
+summary_outcome() {
+  local status="$1" detail="$2"
+  case "$status" in
+    UPDATED)
+      if [[ "$detail" =~ ^[vV]?[0-9]+([.][0-9A-Za-z+-]+)*$ ]]; then
+        printf 'Updated to %s' "$detail"
+      else
+        printf 'Update completed'
+      fi
+      ;;
+    "UP TO DATE")
+      if [[ "$detail" =~ ^[vV]?[0-9]+([.][0-9A-Za-z+-]+)*$ ]]; then
+        printf 'Current: %s' "$detail"
+      elif [[ "$detail" =~ [Tt]ools?\ current ]]; then
+        printf '%s' "$detail"
+      else
+        printf 'No change needed'
+      fi
+      ;;
+    "UPDATE AVAIL")
+      if [[ "$detail" =~ ^[vV]?[0-9]+([.][0-9A-Za-z+-]+)*$ ]]; then
+        printf 'Available: %s' "$detail"
+      else
+        printf 'Update available'
+      fi
+      ;;
+    FAILED) printf 'See diagnostic below' ;;
+    SKIPPED|"DIRTY (SKIPPED)") printf 'See skip note below' ;;
+    CACHED) printf 'Cached package ready' ;;
+    CLEANED|DEBLOATED) printf '%s' "${detail:-Cleanup complete}" ;;
+    *) printf '%s' "$detail" ;;
+  esac
+}
+
 if [[ "$OUTPUT_FORMAT" == "json" ]]; then
   run_py -c '
 import json, sys
@@ -3964,14 +4050,14 @@ echo -e "${BOLD}${CYAN}╭──────────────────
 # 90-column dashboard: 2 spaces + title padded to 86 + border.
 echo -e "${BOLD}${CYAN}│${RESET}  ${BOLD}$(pad_display "📊 Sync Summary Dashboard" 86)${RESET}${BOLD}${CYAN}│${RESET}"
 echo -e "${BOLD}${CYAN}├─────────────────────┬────────────┬────────────────────┬────────────────────────┬───────┤${RESET}"
-printf "${BOLD}${CYAN}│${RESET} %-19s │ %-10s │ %-18s │ %-22s │ %-5s ${BOLD}${CYAN}│${RESET}\n" "Target" "Scope" "Status" "Details" "Time"
+printf "${BOLD}${CYAN}│${RESET} %-19s │ %-10s │ %-18s │ %-22s │ %-5s ${BOLD}${CYAN}│${RESET}\n" "Target" "Scope" "Status" "Outcome" "Time"
 echo -e "${BOLD}${CYAN}├─────────────────────┼────────────┼────────────────────┼────────────────────────┼───────┤${RESET}"
 
 for i in "${!REPORT_NAMES[@]}"; do
   name="${REPORT_NAMES[$i]}"
   type="${REPORT_TYPES[$i]}"
   status="${REPORT_STATUS[$i]}"
-  detail="${REPORT_DETAILS[$i]}"
+  detail="$(summary_outcome "$status" "${REPORT_DETAILS[$i]}")"
   dur="${REPORT_DURATIONS[$i]}"
 
   case "$status" in
@@ -4005,7 +4091,17 @@ for i in "${!REPORT_NAMES[@]}"; do
     "${name:0:19}" \
     "$type_badge" "$pad_type_sp" \
     "$status_badge" "$pad_status_sp" \
-    "${detail:0:22}" "$dur"
+    "$(printf '%s\n' "$detail" | fold -s -w 22 | sed -n '1p')" "$dur"
+
+  detail_lines="$(printf '%s\n' "$detail" | fold -s -w 22)"
+  if [[ "$detail_lines" == *$'\n'* ]]; then
+    detail_lines="${detail_lines#*$'\n'}"
+    while IFS= read -r detail_line; do
+      [[ -n "$detail_line" ]] || continue
+      printf "${BOLD}${CYAN}│${RESET} %-19s │ %-10s │ %-18s │ %-22s │ %-5s ${BOLD}${CYAN}│${RESET}\n" \
+        "" "" "" "$detail_line" ""
+    done <<< "$detail_lines"
+  fi
 done
 
 echo -e "${BOLD}${CYAN}╰─────────────────────┴────────────┴────────────────────┴────────────────────────┴───────╯${RESET}"
