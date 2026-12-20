@@ -314,7 +314,46 @@ rm -f "$tmp_hash_f"
 assert_eq "verify_sha256_hex accepts matching digest" "0" "$rc_256_ok"
 assert_eq "verify_sha256_hex rejects tampered digest" "1" "$rc_256_bad"
 
-# 10. Sandbox idempotency check for install.sh (Bash + Zsh + Windows shims when on Windows)
+# 10. Installer-managed self-update refreshes same-version code on normal update runs.
+self_home="$(mktemp -d)"
+self_bin="$self_home/.local/bin"
+self_mock_bin="$self_home/mock-bin"
+mkdir -p "$self_bin" "$self_mock_bin"
+cp "$AIUP" "$self_bin/aiup"
+chmod +x "$self_bin/aiup"
+self_update_fixture="$self_home/aiup-next"
+head -n 1 "$AIUP" >"$self_update_fixture"
+printf '%s\n' '# same-version self-update fixture' >>"$self_update_fixture"
+tail -n +2 "$AIUP" >>"$self_update_fixture"
+cat >"$self_mock_bin/curl" <<'MOCK_CURL'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; out="${1:-}"; fi
+  shift
+done
+[ -n "$out" ] || exit 2
+cp "$AIUP_SELF_UPDATE_FIXTURE" "$out"
+MOCK_CURL
+chmod +x "$self_mock_bin/curl"
+self_version="$(sed -nE 's/^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$AIUP")"
+self_update_json="$(HOME="$self_home" PATH="$self_mock_bin:$PATH" AIUP_SELF_UPDATE_FIXTURE="$self_update_fixture" \
+  "$self_bin/aiup" --self-update --json)"
+self_update_count="$(printf '%s' "$self_update_json" | json_field 'counts.updated')"
+self_update_detail="$(printf '%s' "$self_update_json" | json_field 'results.0.details')"
+assert_eq "self-update refreshes changed code at the same version" "1" "$self_update_count"
+assert_eq "same-version self-update explains content refresh" "Refreshed v${self_version} (code changed)" "$self_update_detail"
+if cmp -s "$self_update_fixture" "$self_bin/aiup"; then
+  echo "PASS: self-update atomically installs same-version code"
+  ((PASS++)) || true
+else
+  echo "FAIL: self-update did not replace changed same-version code" >&2
+  FAILURES+=("same-version self-update replacement")
+  ((FAIL++)) || true
+fi
+rm -rf "$self_home"
+
+# 11. Sandbox idempotency check for install.sh (Bash + Zsh + Windows shims when on Windows)
 tmp_home="$(mktemp -d)"
 HOME="$tmp_home" PATH="/usr/bin:/bin" SHELL="/bin/zsh" "${ROOT_DIR}/install.sh" >/dev/null
 HOME="$tmp_home" PATH="/usr/bin:/bin" SHELL="/bin/zsh" "${ROOT_DIR}/install.sh" >/dev/null
