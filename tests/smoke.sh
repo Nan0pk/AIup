@@ -71,6 +71,9 @@ bash -n "$AIUP"
 bash -n "${ROOT_DIR}/install.sh"
 echo "PASS: bash -n syntax checks"
 ((PASS++)) || true
+reported_version="$("$AIUP" --version | awk '{print $3}')"
+source_version="$(sed -nE 's/^VERSION="([^"]+)"$/\1/p' "$AIUP")"
+assert_eq "CLI reports the current bumped version" "$source_version" "$reported_version"
 
 # 2. Missing arg guards (-o / -s)
 if "$AIUP" -o >/dev/null 2>&1; then
@@ -151,7 +154,57 @@ rm -rf "$parallel_fixture"
 assert_eq "bounded workers execute independent updaters concurrently" "0" "$parallel_overlap_rc"
 assert_eq "both concurrent worker results are collected" "2" "$parallel_overlap_count"
 
-# 4d. Failed updater output is preserved as a structured reason in worker JSON.
+# 4d. A bounded pool refills freed slots and exposes live worker activity.
+pool_fixture="$(mktemp -d)"
+mkdir -p "$pool_fixture/bin"
+for tool in agy claude codex mimo kilo goose; do
+  cat >"$pool_fixture/bin/$tool" <<'MOCK'
+#!/bin/sh
+name="${0##*/}"
+if [ "${1:-}" = "--version" ]; then printf '%s 1.0\n' "$name"; exit 0; fi
+sleep 2
+echo 'already on the latest'
+MOCK
+  chmod +x "$pool_fixture/bin/$tool"
+done
+pool_rc=0
+pool_text="$(PATH="$pool_fixture/bin:$PATH" "$AIUP" -j 4 -o agy,claude,codex,mimo,kilo,goose --no-color 2>/dev/null)" || pool_rc=$?
+pool_launches="$(printf '%s\n' "$pool_text" | grep -c '\[parallel\] ▶' || true)"
+pool_progress="$(printf '%s\n' "$pool_text" | grep -c '\[parallel\].*\[' || true)"
+pool_results="$(printf '%s' "$pool_text" | grep -c '\[parallel\] ✓' || true)"
+pool_summary_outcome="$(printf '%s' "$pool_text" | grep -c 'No change needed' || true)"
+first_finish_line="$(printf '%s\n' "$pool_text" | grep -n -m1 '\[parallel\] ✓' | cut -d: -f1)"
+refill_line="$(printf '%s\n' "$pool_text" | grep -n -m1 '▶ kilo' | cut -d: -f1)"
+rm -rf "$pool_fixture"
+assert_eq "bounded worker pool exits successfully" "0" "$pool_rc"
+assert_eq "worker pool launches queued targets into freed slots" "6" "$pool_launches"
+if [[ "$pool_progress" =~ ^[0-9]+$ ]] && (( pool_progress > 0 )); then
+  echo "PASS: worker pool reports per-worker live progress"
+  ((PASS++)) || true
+else
+  echo "FAIL: worker pool did not report live progress" >&2
+  FAILURES+=("live parallel progress")
+  ((FAIL++)) || true
+fi
+assert_eq "all queued worker results are displayed" "6" "$pool_results"
+if (( pool_summary_outcome > 0 )); then
+  echo "PASS: summary outcomes explain status instead of echoing raw version fragments"
+  ((PASS++)) || true
+else
+  echo "FAIL: summary outcome was not normalized" >&2
+  FAILURES+=("normalized summary outcome")
+  ((FAIL++)) || true
+fi
+if [[ "$first_finish_line" =~ ^[0-9]+$ && "$refill_line" =~ ^[0-9]+$ ]] && (( first_finish_line < refill_line )); then
+  echo "PASS: worker slot refills immediately after a completion"
+  ((PASS++)) || true
+else
+  echo "FAIL: worker pool did not visibly refill a slot after completion" >&2
+  FAILURES+=("immediate worker slot refill")
+  ((FAIL++)) || true
+fi
+
+# 4e. Failed updater output is preserved as a structured reason in worker JSON.
 mock_bin="$(mktemp -d)"
 cat >"$mock_bin/agy" <<'MOCK'
 #!/bin/sh

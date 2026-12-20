@@ -78,10 +78,14 @@ limit (1–16); use `-j 1` to force sequential execution. Only a conservative
 allowlist of independent, tool-owned CLI updaters currently runs concurrently.
 Package-manager installs, desktop installers, shared Python/npm environments,
 and housekeeping remain sequential to avoid package/cache locks and file races.
-Each worker writes to its own result files; AIup collects statuses in target
-order after workers finish, so parallel output cannot interleave and one failure
-does not hide another. Lower the limit with `-j 2` on constrained hosts; higher
-worker counts do not necessarily make network/package operations faster.
+Each worker writes to private result and progress files. AIup reports live worker
+activity and collects each result as soon as it finishes, immediately refilling
+that slot from the eligible queue; one failure does not hide another. After about
+two-thirds of selected parallel CLI updates finish, the remaining workers keep
+running alongside the rest of the CLI and desktop work. Their final results are
+collected before housekeeping begins. Lower the limit with `-j 2` on constrained
+hosts; higher worker counts do not necessarily make network/package operations
+faster.
 
 Normal update runs first check the official AIup channel and re-launch the
 installer-managed copy in `~/.local/bin` with the original arguments when either
@@ -91,8 +95,10 @@ run. `-l`, `-c`, and `-C` skip self-update to keep inventory and check modes
 non-mutating. If the startup check fails, AIup still runs your targets and
 reports its own failure in the summary.
 
-Interactive runs show elapsed time, the latest output, and how long the active
-updater has been quiet on one rolling line. Redirected text runs print a bounded
+Parallel runs show an animated worker-pool indicator, completion bar, active
+worker timers, and each worker's latest output; completed slots are marked and
+refilled immediately. Interactive updater runs also show elapsed time, latest
+output, and quiet time on a rolling line. Redirected text runs print a bounded
 preview followed by five-second liveness heartbeats during long or quiet steps;
 `--json` remains result-only.
 
