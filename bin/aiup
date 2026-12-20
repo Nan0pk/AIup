@@ -2118,6 +2118,9 @@ run_self_updater_cli() {
   if [[ $rc -ne 0 ]]; then
     local failure_reason
     failure_reason="$(last_meaningful_line "$output")"
+    if [[ -z "$failure_reason" && -n "${AIUP_PROGRESS_FILE:-}" && -s "$AIUP_PROGRESS_FILE" ]]; then
+      failure_reason="$(cat "$AIUP_PROGRESS_FILE" 2>/dev/null)"
+    fi
     [[ -n "$failure_reason" ]] || failure_reason="${bin_name} ${subcmd} exited ${rc} without a diagnostic message."
     log_card_end "FAILED" "${bin_name} ${subcmd} exited ${rc}" "$dur"
     record_result "$id" "CLI" "FAILED" "Exit ${rc}" "$dur" "$failure_reason"
