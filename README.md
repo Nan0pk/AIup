@@ -83,11 +83,13 @@ order after workers finish, so parallel output cannot interleave and one failure
 does not hide another. Lower the limit with `-j 2` on constrained hosts; higher
 worker counts do not necessarily make network/package operations faster.
 
-Normal update runs first check for a newer AIup and re-launch themselves with
-the original arguments if there is one. That applies to installer-managed
-copies in `~/.local/bin`; `-l`, `-c`, and `-C` skip the self-update. If the
-startup check fails, AIup still runs your targets and reports its own failure
-in the summary.
+Normal update runs first check the official AIup channel and re-launch the
+installer-managed copy in `~/.local/bin` with the original arguments when either
+the version is newer or the script contents changed at the same version. This
+lets code-only releases reach existing installs on their next normal update
+run. `-l`, `-c`, and `-C` skip self-update to keep inventory and check modes
+non-mutating. If the startup check fails, AIup still runs your targets and
+reports its own failure in the summary.
 
 Interactive runs show elapsed time, the latest output, and how long the active
 updater has been quiet on one rolling line. Redirected text runs print a bounded

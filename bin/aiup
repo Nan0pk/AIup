@@ -2411,11 +2411,11 @@ self_update_aiup() {
   [[ "${AIUP_PARALLEL_WORKER:-0}" == "1" ]] && return 0
   [[ "$MODE_LABEL" == "update" ]] || return 0
   if [[ -n "${AIUP_SELF_UPDATED_FROM:-}" ]]; then
-    record_result "aiup" "CLI" "UPDATED" "v$AIUP_SELF_UPDATED_FROM → v$VERSION" "${AIUP_SELF_UPDATE_DURATION:-0.0s}"
-    unset AIUP_SELF_UPDATED_FROM AIUP_SELF_UPDATE_DURATION
+    record_result "aiup" "CLI" "UPDATED" "${AIUP_SELF_UPDATE_DETAILS:-v$AIUP_SELF_UPDATED_FROM → v$VERSION}" "${AIUP_SELF_UPDATE_DURATION:-0.0s}"
+    unset AIUP_SELF_UPDATED_FROM AIUP_SELF_UPDATE_DURATION AIUP_SELF_UPDATE_DETAILS
     return 0
   fi
-  local source_dir installed staged latest dur start
+  local source_dir installed staged latest dur start content_changed update_note
   source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || return 0
   installed="$source_dir/${BASH_SOURCE[0]##*/}"
   if [[ "$installed" == "$source_dir/uai" && -L "$installed" && "$installed" -ef "$source_dir/aiup" ]]; then
@@ -2447,16 +2447,24 @@ self_update_aiup() {
       [[ "$(head -n 1 "$staged")" == '#!/usr/bin/env bash' ]] &&
       latest="$(sed -nE 's/^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$staged")" &&
       [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && bash -n "$staged" 2>/dev/null; then
-    if is_version_gt "$latest" "$VERSION"; then
+    content_changed=0
+    cmp -s "$staged" "$installed" || content_changed=1
+    if is_version_gt "$latest" "$VERSION" || { [[ "$latest" == "$VERSION" && $content_changed -eq 1 ]]; }; then
+      if [[ "$latest" == "$VERSION" ]]; then
+        update_note="Refreshed v$VERSION (code changed)"
+      else
+        update_note="v$VERSION → v$latest"
+      fi
       if chmod 755 "$staged" && mv -f "$staged" "$installed"; then
         dur="$(elapsed_since "$start")"
-        log_card_end "UPDATED" "v$VERSION → v$latest" "$dur"
+        log_card_end "UPDATED" "$update_note" "$dur"
         if [[ $SELF_ONLY -eq 1 ]]; then
           VERSION="$latest"
-          record_result "aiup" "CLI" "UPDATED" "v$latest" "$dur"
+          record_result "aiup" "CLI" "UPDATED" "$update_note" "$dur"
           return 0
         fi
-        AIUP_SELF_UPDATED_FROM="$VERSION" AIUP_SELF_UPDATE_DURATION="$dur" exec "$installed" "${ORIGINAL_ARGS[@]}"
+        AIUP_SELF_UPDATED_FROM="$VERSION" AIUP_SELF_UPDATE_DURATION="$dur" \
+          AIUP_SELF_UPDATE_DETAILS="$update_note" exec "$installed" "${ORIGINAL_ARGS[@]}"
       fi
     else
       rm -f "$staged"
