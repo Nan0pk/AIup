@@ -6,6 +6,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AIUP="${ROOT_DIR}/bin/aiup"
 PASS=0
 FAIL=0
+FAILURES=()
+
+# Keep failing assertions visible in GitHub's check annotations as well as the
+# raw job log, so a red check is diagnosable without downloading its log bundle.
+trap 'rc=$?; trap - ERR; if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then echo "::error title=Smoke command failed::line ${LINENO}: ${BASH_COMMAND} (exit ${rc})"; fi; exit "$rc"' ERR
 
 IS_WINDOWS=0
 case "$(uname -s)" in
@@ -56,6 +61,7 @@ assert_eq() {
     ((PASS++)) || true
   else
     echo "FAIL: $name (expected '$expected', got '$actual')" >&2
+    FAILURES+=("$name")
     ((FAIL++)) || true
   fi
 }
@@ -69,6 +75,7 @@ echo "PASS: bash -n syntax checks"
 # 2. Missing arg guards (-o / -s)
 if "$AIUP" -o >/dev/null 2>&1; then
   echo "FAIL: -o without value should fail" >&2
+  FAILURES+=("-o missing-value validation")
   ((FAIL++)) || true
 else
   echo "PASS: -o missing value rejected cleanly"
@@ -77,6 +84,7 @@ fi
 
 if "$AIUP" -s >/dev/null 2>&1; then
   echo "FAIL: -s without value should fail" >&2
+  FAILURES+=("-s missing-value validation")
   ((FAIL++)) || true
 else
   echo "PASS: -s missing value rejected cleanly"
@@ -87,6 +95,7 @@ fi
 help_out="$("$AIUP" -h --no-color)"
 if printf '%s' "$help_out" | grep -q $'\x1b'; then
   echo "FAIL: -h --no-color emitted ANSI escapes" >&2
+  FAILURES+=("--no-color output")
   ((FAIL++)) || true
 else
   echo "PASS: -h --no-color strips ANSI escapes"
@@ -167,6 +176,7 @@ if printf '%s' "$parallel_fail_text" | grep -Fq 'Failed — why, and how to inve
   ((PASS++)) || true
 else
   echo "FAIL: text failure report omitted its diagnostic" >&2
+  FAILURES+=("text-mode failure diagnostic")
   printf '%s\n' "$parallel_fail_text" >&2
   ((FAIL++)) || true
 fi
@@ -211,6 +221,7 @@ if printf '%s' "$heartbeat_out" | grep -q 'Still running'; then
   ((PASS++)) || true
 else
   echo "FAIL: stream_progress omitted its quiet-operation heartbeat" >&2
+  FAILURES+=("stream_progress quiet heartbeat")
   ((FAIL++)) || true
 fi
 
@@ -251,6 +262,7 @@ fi
 dry_text="$("$AIUP" -c -o agy,claude,codex,opencode --no-color)"
 if printf '%s' "$dry_text" | grep -q 'vv[0-9]'; then
   echo "FAIL: duplicate 'vv' version prefix found" >&2
+  FAILURES+=("duplicate version prefix")
   ((FAIL++)) || true
 else
   echo "PASS: clean single 'v' prefix in CLI skip output"
@@ -528,4 +540,9 @@ rm -rf "$flags_tmp"
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
+if [[ $FAIL -gt 0 && "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  for failed_test in "${FAILURES[@]}"; do
+    echo "::error title=Smoke assertion failed::$failed_test"
+  done
+fi
 [[ $FAIL -eq 0 ]]
