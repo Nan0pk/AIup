@@ -316,6 +316,9 @@ assert_eq "verify_sha256_hex rejects tampered digest" "1" "$rc_256_bad"
 
 # 10. Installer-managed self-update refreshes same-version code on normal update runs.
 self_home="$(mktemp -d)"
+# Resolve macOS /var -> /private paths because aiup canonicalizes BASH_SOURCE
+# before comparing the installer-managed ~/.local/bin location.
+self_home="$(cd "$self_home" && pwd -P)"
 self_bin="$self_home/.local/bin"
 self_mock_bin="$self_home/mock-bin"
 mkdir -p "$self_bin" "$self_mock_bin"
