@@ -2489,7 +2489,6 @@ self_update_aiup() {
 # housekeeping stay sequential to avoid package/cache locks and file races.
 AIUP_PARALLEL_ENGINE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/${BASH_SOURCE[0]##*/}"
 PARALLEL_TMP=""
-declare -a PARALLEL_BATCH=()
 
 parallel_scope() {
   case "$1" in
