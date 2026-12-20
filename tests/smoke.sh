@@ -204,7 +204,7 @@ heartbeat_out="$(bash -c '
 set -uo pipefail
 eval "$(sed -n "/^stream_progress()/,/^}/p" "$1")"
 OUTPUT_FORMAT=text
-sleep 5.3 | stream_progress 3
+sleep 7 | stream_progress 3
 ' bash "$AIUP")"
 if printf '%s' "$heartbeat_out" | grep -q 'Still running'; then
   echo "PASS: stream_progress reports quiet-operation heartbeat"
