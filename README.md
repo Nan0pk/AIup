@@ -46,6 +46,7 @@ aiup -l              # Inventory: what's installed, at which versions
 | `aiup -c` | **Dry run.** Query every version source, change nothing |
 | `aiup -C` | Housekeeping and cache debloat only |
 | `aiup -c -C` | Dry-run housekeeping — shows how much is reclaimable |
+| `aiup -j 4` | Run up to four independent CLI self-updaters concurrently; unsafe/shared targets remain serial |
 | `aiup --no-clean` | Update only, skip the debloat pass |
 | `aiup -l` | Version dashboard for everything detected |
 | `aiup -l --json` | Same inventory as JSON |
@@ -67,7 +68,20 @@ aiup --json                # Machine-readable results (see below)
 aiup -S                    # Pre-authenticate sudo once, then run unattended
 aiup --no-sudo             # Never prompt; skip privileged steps
 aiup --force-git           # Stash dirty checkouts, pull/build, then pop the stash
+aiup -j 4                  # Up to four independent CLI self-updaters at once
 ```
+
+### Bounded parallelism
+
+Runs use a bounded worker pool of four by default. `-j, --jobs N` changes the
+limit (1–16); use `-j 1` to force sequential execution. Only a conservative
+allowlist of independent, tool-owned CLI updaters currently runs concurrently.
+Package-manager installs, desktop installers, shared Python/npm environments,
+and housekeeping remain sequential to avoid package/cache locks and file races.
+Each worker writes to its own result files; AIup collects statuses in target
+order after workers finish, so parallel output cannot interleave and one failure
+does not hide another. Lower the limit with `-j 2` on constrained hosts; higher
+worker counts do not necessarily make network/package operations faster.
 
 Normal update runs first check for a newer AIup and re-launch themselves with
 the original arguments if there is one. That applies to installer-managed
@@ -76,8 +90,9 @@ startup check fails, AIup still runs your targets and reports its own failure
 in the summary.
 
 Interactive runs show elapsed time, the latest output, and how long the active
-updater has been quiet on one rolling line. Redirected output prints a bounded
-preview; `--json` prints only the result.
+updater has been quiet on one rolling line. Redirected text runs print a bounded
+preview followed by five-second liveness heartbeats during long or quiet steps;
+`--json` remains result-only.
 
 ---
 
@@ -162,7 +177,11 @@ rows omit the key entirely rather than emitting an empty string:
 ```
 
 A skip never makes a run exit non-zero — only `FAILED` does, so a machine where
-every target is skipped still exits `0`.
+every target is skipped still exits `0`. Failed targets also appear in a
+consolidated `Failed — why, and how to investigate` section. AIup uses the last
+meaningful updater output line when it can capture one; otherwise it reports the
+specific recorded failure (including the exit code) and an isolated retry
+command. `--json` includes a `reason` for failed rows as well as skipped rows.
 
 ---
 

@@ -101,6 +101,76 @@ mode_Cc="$(printf '%s' "$json_Cc" | json_field 'mode')"
 assert_eq "-c -C mode is check" "check" "$mode_cC"
 assert_eq "-C -c mode is check" "check" "$mode_Cc"
 
+# 4b. Bounded worker mode aggregates valid JSON results in the parent.
+parallel_json="$("$AIUP" -c -C -j 2 -o clean-dumps --json)"
+parallel_mode="$(printf '%s' "$parallel_json" | json_field 'mode')"
+parallel_target="$(printf '%s' "$parallel_json" | json_field 'results.0.target')"
+assert_eq "parallel check preserves check mode" "check" "$parallel_mode"
+assert_eq "parallel worker result is aggregated" "clean-dumps" "$parallel_target"
+parallel_bad_rc=0
+"$AIUP" --jobs 0 >/dev/null 2>&1 || parallel_bad_rc=$?
+assert_eq "--jobs rejects zero" "2" "$parallel_bad_rc"
+
+# 4c. Two independent updater fixtures wait for each other, proving overlap.
+parallel_fixture="$(mktemp -d)"
+parallel_barrier="$parallel_fixture/barrier"
+mkdir -p "$parallel_barrier" "$parallel_fixture/bin"
+for tool in agy claude; do
+  cat >"$parallel_fixture/bin/$tool" <<'MOCK'
+#!/bin/sh
+name="${0##*/}"
+if [ "${1:-}" = "--version" ]; then printf '%s 1.0\n' "$name"; exit 0; fi
+touch "$AIUP_BARRIER/$name.started"
+i=0
+while [ "$i" -lt 50 ]; do
+  [ -f "$AIUP_BARRIER/agy.started" ] && [ -f "$AIUP_BARRIER/claude.started" ] && break
+  sleep 0.1
+  i=$((i + 1))
+done
+if [ ! -f "$AIUP_BARRIER/agy.started" ] || [ ! -f "$AIUP_BARRIER/claude.started" ]; then
+  echo 'fixture diagnostic: sibling updater never started'
+  exit 88
+fi
+echo 'already on the latest'
+MOCK
+  chmod +x "$parallel_fixture/bin/$tool"
+done
+parallel_overlap_rc=0
+parallel_overlap_json="$(AIUP_BARRIER="$parallel_barrier" PATH="$parallel_fixture/bin:$PATH" "$AIUP" -o agy,claude --json 2>/dev/null)" || parallel_overlap_rc=$?
+parallel_overlap_count="$(printf '%s' "$parallel_overlap_json" | json_field 'counts.total')"
+rm -rf "$parallel_fixture"
+assert_eq "bounded workers execute independent updaters concurrently" "0" "$parallel_overlap_rc"
+assert_eq "both concurrent worker results are collected" "2" "$parallel_overlap_count"
+
+# 4d. Failed updater output is preserved as a structured reason in worker JSON.
+mock_bin="$(mktemp -d)"
+cat >"$mock_bin/agy" <<'MOCK'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo 'agy 1.0'; exit 0; fi
+echo 'fixture diagnostic: updater refused'
+exit 23
+MOCK
+chmod +x "$mock_bin/agy"
+parallel_fail_rc=0
+parallel_fail_json="$(PATH="$mock_bin:$PATH" "$AIUP" -j 2 -o agy --json 2>/dev/null)" || parallel_fail_rc=$?
+parallel_text_rc=0
+parallel_fail_text="$(PATH="$mock_bin:$PATH" "$AIUP" -o agy --no-color 2>/dev/null)" || parallel_text_rc=$?
+rm -rf "$mock_bin"
+parallel_fail_status="$(printf '%s' "$parallel_fail_json" | json_field 'results.0.status')"
+parallel_fail_reason="$(printf '%s' "$parallel_fail_json" | json_field 'results.0.reason')"
+assert_eq "parallel worker preserves failure exit status" "1" "$parallel_fail_rc"
+assert_eq "parallel worker reports failed target" "FAILED" "$parallel_fail_status"
+assert_eq "failure reason includes updater diagnostic" "fixture diagnostic: updater refused" "$parallel_fail_reason"
+assert_eq "text-mode failed update exits non-zero" "1" "$parallel_text_rc"
+if printf '%s' "$parallel_fail_text" | grep -Fq 'Failed — why, and how to investigate' && printf '%s' "$parallel_fail_text" | grep -Fq 'fixture diagnostic: updater refused'; then
+  echo "PASS: text failure report explains the updater diagnostic"
+  ((PASS++)) || true
+else
+  echo "FAIL: text failure report omitted its diagnostic" >&2
+  printf '%s\n' "$parallel_fail_text" >&2
+  ((FAIL++)) || true
+fi
+
 # 5. Inventory JSON is valid and contains expected schema keys
 inv_json="$("$AIUP" -l --json)"
 printf '%s' "$inv_json" | "$PY_BIN" -c '
@@ -128,6 +198,21 @@ for i in range(25):
     time.sleep(0.01)" | stream_progress 3 >/dev/null
 ' || rc=$?
 assert_eq "stream_progress drains without SIGPIPE" "0" "$rc"
+
+# Long quiet operations now emit periodic text-mode liveness heartbeats.
+heartbeat_out="$(bash -c '
+set -uo pipefail
+eval "$(sed -n "/^stream_progress()/,/^}/p" "$1")"
+OUTPUT_FORMAT=text
+sleep 5.3 | stream_progress 3
+' bash "$AIUP")"
+if printf '%s' "$heartbeat_out" | grep -q 'Still running'; then
+  echo "PASS: stream_progress reports quiet-operation heartbeat"
+  ((PASS++)) || true
+else
+  echo "FAIL: stream_progress omitted its quiet-operation heartbeat" >&2
+  ((FAIL++)) || true
+fi
 
 # Exercise a non-C collation when en_US is installed, and assert the actual output.
 progress_locale="$(locale -a 2>/dev/null | awk '!found && tolower($0) ~ /^en_us\.utf-?8$/ { print; found = 1 }')"

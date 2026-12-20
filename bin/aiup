@@ -121,16 +121,25 @@ OUTPUT_FORMAT="text" # "text", "json"
 FORCE_GIT=0
 FORCE_PREAUTH=0    # 1 for -S/--sudo
 NO_SUDO=0
+JOBS=4             # bounded default concurrency; unsafe target classes stay serial
 DO_CLEANUP=1
 NPM_DID_UPDATE=0
 SUDO_KEEP_ALIVE_PID=""
+AIUP_PROGRESS_FILE=""
 declare -a ONLY_TARGETS=()
 declare -a SKIP_TARGETS=()
 declare -a PYTHON_CMD=()
+declare -a PARALLEL_ACTIVE_PIDS=()
 
 cleanup_on_exit() {
   if [[ -n "${SUDO_KEEP_ALIVE_PID:-}" ]]; then
     kill "$SUDO_KEEP_ALIVE_PID" 2>/dev/null || true
+  fi
+  [[ -z "${AIUP_PROGRESS_FILE:-}" ]] || rm -f "$AIUP_PROGRESS_FILE"
+  if [[ -n "${PARALLEL_TMP:-}" ]]; then
+    local pid
+    for pid in "${PARALLEL_ACTIVE_PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
+    rm -rf "$PARALLEL_TMP"
   fi
 }
 trap cleanup_on_exit EXIT
@@ -386,6 +395,7 @@ usage() {
   echo -e "    ${CYAN}-s, --skip <names>${RESET}    Skip specified targets (comma-separated)"
   echo -e "    ${CYAN}--json${RESET}                Output results in JSON format"
   echo -e "    ${CYAN}--force-git${RESET}           Stash, pull, and restore dirty git checkouts"
+  echo -e "    ${CYAN}-j, --jobs <N>${RESET}       Run up to N independent CLI updaters concurrently (default: 4; max: 16)"
   echo -e "    ${CYAN}--no-color${RESET}            Disable colored terminal output"
   echo ""
   echo -e "${BOLD}SUPPORTED TARGETS:${RESET}"
@@ -469,6 +479,15 @@ while [[ $# -gt 0 ]]; do
     --force-git)
       FORCE_GIT=1
       shift
+      ;;
+    -j|--jobs)
+      require_arg_value "$1" "${2:-}"
+      if [[ ! "$2" =~ ^[0-9]+$ ]] || (( 10#$2 < 1 || 10#$2 > 16 )); then
+        printf '%s\n' 'aiup: --jobs requires an integer from 1 through 16.' >&2
+        exit 2
+      fi
+      JOBS=$((10#$2))
+      shift 2
       ;;
     --no-color)
       shift
@@ -577,6 +596,12 @@ record_result() {
   local detail="$4"
   local duration="$5"
   local reason="${6:-}"
+  if [[ "$status" == "FAILED" && -z "$reason" && -n "${AIUP_PROGRESS_FILE:-}" && -s "$AIUP_PROGRESS_FILE" ]]; then
+    reason="$(cat "$AIUP_PROGRESS_FILE" 2>/dev/null)"
+  fi
+  if [[ "$status" == "FAILED" && -z "$reason" ]]; then
+    reason="${detail:-The target operation returned a non-zero result.}"
+  fi
 
   REPORT_NAMES+=("$name")
   REPORT_TYPES+=("$type")
@@ -599,6 +624,12 @@ record_result() {
 }
 
 log_card_start() {
+  if [[ -z "${AIUP_PROGRESS_FILE:-}" ]]; then
+    AIUP_PROGRESS_FILE="$(mktemp "${TMPDIR:-/tmp}/aiup-progress.XXXXXXXX")" 2>/dev/null || AIUP_PROGRESS_FILE=""
+    [[ -z "$AIUP_PROGRESS_FILE" ]] || export AIUP_PROGRESS_FILE
+  elif [[ -n "$AIUP_PROGRESS_FILE" ]]; then
+    : >"$AIUP_PROGRESS_FILE" 2>/dev/null || true
+  fi
   [[ "$OUTPUT_FORMAT" == "json" ]] && return
   log_card_close
   local title="$1"
@@ -658,17 +689,22 @@ stream_progress() {
   local max_lines="${1:-6}" capture="${2:-}" count=0
   local line pending="" rc read_timeout=()
   local width=74 columns=80 frame=0 live=0 tick="" last_tick="" drawn=0 tail_width
-  local started=$SECONDS last_output=$SECONDS records=0 last_line="" prefix preview
+  local started=$SECONDS last_output=$SECONDS last_report=$SECONDS records=0 last_line="" prefix preview
   local -a spinner=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
   local esc_strip=$'s/\x1B\\[[0-?]*[ -/]*[@-~]//g'
-  if [[ "$OUTPUT_FORMAT" != "json" && -t 1 && "${TERM:-dumb}" != "dumb" ]]; then
-    live=1
-    columns="$(tput cols 2>/dev/null || printf '80')"
-    [[ "$columns" =~ ^[0-9]+$ ]] || columns=80
-    if (( columns < 32 )); then
-      live=0
-    elif [[ "$capture" != "may-prompt" ]]; then
+  if [[ "$OUTPUT_FORMAT" != "json" ]]; then
+    if [[ -t 1 && "${TERM:-dumb}" != "dumb" ]]; then
+      live=1
+      columns="$(tput cols 2>/dev/null || printf '80')"
+      [[ "$columns" =~ ^[0-9]+$ ]] || columns=80
+      if (( columns < 32 )); then live=0; fi
+    fi
+    if (( live )) && [[ "$capture" != "may-prompt" ]]; then
       read_timeout=(-t 1)
+    elif (( !live )); then
+      # Piped/redirected runs need liveness too: print a quiet heartbeat rather
+      # than draining a long installer silently after the bounded preview.
+      read_timeout=(-t 5)
     fi
   fi
 
@@ -678,27 +714,46 @@ stream_progress() {
     if (( rc > 128 )); then
       # Bash can return a partial line on timeout. Join it to the next read.
       pending+="$line"
+      if (( !live )) && [[ "$OUTPUT_FORMAT" != "json" ]]; then
+        printf '  │   ↳ Still running · %ss elapsed · quiet for %ss%s\n' \
+          "$((SECONDS - started))" "$((SECONDS - last_output))" "${last_line:+ · $last_line}"
+        last_report=$SECONDS
+      fi
+      (( live )) || continue
     else
       line="$pending$line"
       pending=""
       [[ -z "$line" && $rc -ne 0 ]] && break
       [[ "$capture" == "capture" ]] && printf '%s\n' "$line" >&3
-      if [[ "$OUTPUT_FORMAT" == "json" ]] || (( !live && count >= max_lines )); then
+      if [[ -n "${AIUP_PROGRESS_FILE:-}" ]]; then
+        local diagnostic_line
+        diagnostic_line="$(printf '%s\n' "$line" | LC_ALL=C sed -E "$esc_strip; s/[[:cntrl:]]//g; s/^[[:space:]]*//; s/[[:space:]]*$//")"
+        if [[ -n "$diagnostic_line" && ! "$diagnostic_line" =~ ^[═─━_=-]{3,}$ && ! "$diagnostic_line" =~ ^[█░▒◒◐◓◑\\|/-]+$ ]]; then
+          printf '%s\n' "$diagnostic_line" >"$AIUP_PROGRESS_FILE" 2>/dev/null || true
+        fi
+      fi
+      if [[ "$OUTPUT_FORMAT" == "json" ]]; then continue; fi
+      [[ -z "$line" ]] && continue
+      # ANSI byte ranges require bytewise collation regardless of the terminal locale.
+      line="$(printf '%s\n' "$line" | LC_ALL=C sed -E "$esc_strip; s/[[:cntrl:]]//g; s/^[[:space:]]*//; s/[[:space:]]*$//")"
+      [[ -z "$line" || "$line" =~ ^[═─━_=-]{3,}$ || "$line" =~ ^[█░▒◒◐◓◑\\|/-]+$ ]] && continue
+      last_output=$SECONDS
+      last_line="$line"
+      if (( !live && count >= max_lines )); then
+        if (( SECONDS - last_report >= 5 )); then
+          printf '  │   ↳ Still running · %ss elapsed · latest: %s\n' \
+            "$((SECONDS - started))" "$last_line"
+          last_report=$SECONDS
+        fi
         continue
       fi
-      [[ -z "$line" ]] && continue
       if (( live )); then
-        last_output=$SECONDS
         ((records++)) || true
         if [[ -n "${EPOCHREALTIME:-}" ]]; then
           tick="${EPOCHREALTIME:0:${#EPOCHREALTIME}-5}"
           [[ "$tick" == "$last_tick" ]] && continue
         fi
       fi
-      # ANSI byte ranges require bytewise collation regardless of the terminal locale.
-      line="$(printf '%s\n' "$line" | LC_ALL=C sed -E "$esc_strip; s/[[:cntrl:]]//g; s/^[[:space:]]*//; s/[[:space:]]*$//")"
-      [[ -z "$line" || "$line" =~ ^[═─━_=-]{3,}$ || "$line" =~ ^[█░▒◒◐◓◑\\|/-]+$ ]] && continue
-      last_line="$line"
     fi
 
     if (( live )); then
@@ -1119,7 +1174,11 @@ winget_query_pkg() {
   local pkg_id="$1"
   [[ $HAS_WINGET -eq 1 ]] || return 1
   local raw
-  raw="$(winget.exe list --exact --id "$pkg_id" --accept-source-agreements --disable-interactivity < /dev/null 2>/dev/null | strip_cr || true)"
+  # Winget can pause on source/network discovery before returning its table.
+  # Route it through the same liveness renderer as installs instead of hiding
+  # the whole query inside a silent command substitution.
+  { raw="$(capture_progress 4 winget.exe list --exact --id "$pkg_id" --accept-source-agreements --disable-interactivity < /dev/null)" || true; } 4>&2
+  raw="$(printf '%s\n' "$raw" | strip_cr)"
   [[ -n "$raw" ]] || return 1
   run_py -c '
 import re, sys
@@ -2033,8 +2092,11 @@ run_self_updater_cli() {
   dur="$(elapsed_since "$t_start")"
 
   if [[ $rc -ne 0 ]]; then
+    local failure_reason
+    failure_reason="$(last_meaningful_line "$output")"
+    [[ -n "$failure_reason" ]] || failure_reason="${bin_name} ${subcmd} exited ${rc} without a diagnostic message."
     log_card_end "FAILED" "${bin_name} ${subcmd} exited ${rc}" "$dur"
-    record_result "$id" "CLI" "FAILED" "Exit ${rc}" "$dur"
+    record_result "$id" "CLI" "FAILED" "Exit ${rc}" "$dur" "$failure_reason"
   elif [[ "$post_v" != "$curr_v" && -n "$post_v" && "$post_v" != "not installed" ]]; then
     log_card_end "UPDATED" "${curr_v} → ${post_v}" "$dur"
     record_result "$id" "CLI" "UPDATED" "${post_v}" "$dur"
@@ -2116,7 +2178,8 @@ check_github_release_status() {
   local latest_tag dur
 
   log_step "Checking GitHub releases for ${repo}..."
-  latest_tag=$(curl -s --connect-timeout 4 "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null | json_get_stdin "tag_name" | sed 's/^v//')
+  { latest_tag="$(capture_progress 3 curl -fsSL --connect-timeout 4 --max-time 30 "https://api.github.com/repos/${repo}/releases/latest")" || true; } 4>&1
+  latest_tag="$(printf '%s\n' "$latest_tag" | json_get_stdin "tag_name" | sed 's/^v//')"
   dur="$(elapsed_since "$t_start")"
 
   if [[ -z "$latest_tag" ]]; then
@@ -2318,6 +2381,7 @@ sync_git_desktop_repo() {
 }
 
 self_update_aiup() {
+  [[ "${AIUP_PARALLEL_WORKER:-0}" == "1" ]] && return 0
   [[ "$MODE_LABEL" == "update" ]] || return 0
   if [[ -n "${AIUP_SELF_UPDATED_FROM:-}" ]]; then
     record_result "aiup" "CLI" "UPDATED" "v$AIUP_SELF_UPDATED_FROM → v$VERSION" "${AIUP_SELF_UPDATE_DURATION:-0.0s}"
@@ -2383,6 +2447,119 @@ self_update_aiup() {
 }
 
 # ==============================================================================
+# BOUNDED PARALLEL TARGET RUNNER
+# ==============================================================================
+# Only a small allowlist of independent, tool-owned CLI self-updaters runs in
+# parallel. Package managers, desktop installers, shared environments, and
+# housekeeping stay sequential to avoid package/cache locks and file races.
+AIUP_PARALLEL_ENGINE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/${BASH_SOURCE[0]##*/}"
+PARALLEL_TMP=""
+declare -a PARALLEL_BATCH=()
+
+parallel_scope() {
+  case "$1" in
+    clean-*) printf 'CLEAN' ;;
+    chatgpt|opencode-desktop|aionui|antigravity-desktop|zcode|copilot|claude-desktop|codex-desktop|cowork-os|orkas|hermes-desktop) printf 'DESKTOP' ;;
+    *) printf 'CLI' ;;
+  esac
+}
+
+parallel_safe_target() {
+  case "$1" in
+    agy|claude|codex|mimo|kilo|goose) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+parallel_json_count() {
+  run_py -c 'import json,sys; print(len(json.load(open(sys.argv[1], encoding="utf-8")).get("results", [])))' "$1" 2>/dev/null
+}
+
+parallel_json_field() {
+  run_py -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); r=d["results"][int(sys.argv[2])]; v=r.get(sys.argv[3], ""); print(v if isinstance(v,str) else "")' "$1" "$2" "$3" 2>/dev/null
+}
+
+run_parallel_batch() {
+  local batch_size="${#PARALLEL_BATCH[@]}" i target rc count row scope status details duration reason stderr_line
+  local -a pids=()
+  (( batch_size == 0 )) && return 0
+  if [[ "$OUTPUT_FORMAT" != "json" ]]; then
+    printf '%s\n' "  [parallel] Running up to $JOBS worker(s): ${PARALLEL_BATCH[*]}"
+  fi
+
+  for ((i=0; i<batch_size; i++)); do
+    target="${PARALLEL_BATCH[$i]}"
+    local -a child_args=(--only "$target" --json)
+    if [[ $DRY_RUN -eq 1 ]]; then child_args+=(--check); fi
+    if [[ "$target" == clean-* ]]; then child_args+=(--clean); else child_args+=(--no-clean); fi
+    [[ $NO_SUDO -eq 1 ]] && child_args+=(--no-sudo)
+    [[ $FORCE_GIT -eq 1 ]] && child_args+=(--force-git)
+    (
+      AIUP_PARALLEL_WORKER=1 bash "$AIUP_PARALLEL_ENGINE" "${child_args[@]}" \
+        >"$PARALLEL_TMP/$target.json" 2>"$PARALLEL_TMP/$target.stderr"
+      printf '%s\n' "$?" >"$PARALLEL_TMP/$target.rc"
+    ) &
+    pids+=("$!")
+  done
+  PARALLEL_ACTIVE_PIDS=("${pids[@]}")
+
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" 2>/dev/null || true
+  done
+  PARALLEL_ACTIVE_PIDS=()
+
+  # Collect in input order, never completion order. Each worker writes a
+  # separate JSON/stderr file, so output cannot interleave or corrupt results.
+  for ((i=0; i<batch_size; i++)); do
+    target="${PARALLEL_BATCH[$i]}"
+    rc="$(cat "$PARALLEL_TMP/$target.rc" 2>/dev/null || printf '127')"
+    count="$(parallel_json_count "$PARALLEL_TMP/$target.json" || true)"
+    if [[ "$count" =~ ^[0-9]+$ ]]; then
+      for ((row=0; row<count; row++)); do
+        scope="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" scope)"
+        status="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" status)"
+        details="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" details)"
+        duration="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" duration)"
+        reason="$(parallel_json_field "$PARALLEL_TMP/$target.json" "$row" reason)"
+        record_result "$target" "${scope:-$(parallel_scope "$target")}" "$status" "$details" "${duration:-0.0s}" "$reason"
+      done
+      if (( count == 0 )) && [[ "$rc" != "0" ]]; then
+        stderr_line="$(last_meaningful_line "$(cat "$PARALLEL_TMP/$target.stderr" 2>/dev/null)")"
+        [[ -n "$stderr_line" ]] || stderr_line="Worker exited $rc without returning a target result."
+        record_result "$target" "$(parallel_scope "$target")" "FAILED" "Parallel worker exited $rc" "0.0s" "$stderr_line"
+      fi
+    else
+      stderr_line="$(last_meaningful_line "$(cat "$PARALLEL_TMP/$target.stderr" 2>/dev/null)")"
+      [[ -n "$stderr_line" ]] || stderr_line="Worker returned invalid JSON (exit $rc)."
+      record_result "$target" "$(parallel_scope "$target")" "FAILED" "Parallel worker returned invalid results" "0.0s" "$stderr_line"
+    fi
+  done
+
+  if [[ "$OUTPUT_FORMAT" != "json" ]]; then
+    printf '%s\n' "  [parallel] Finished batch: ${PARALLEL_BATCH[*]}"
+  fi
+  PARALLEL_BATCH=()
+}
+
+run_parallel_targets() {
+  local target
+  local -a targets=(agy claude codex mimo kilo goose)
+  PARALLEL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/aiup-parallel.XXXXXXXX")" || {
+    record_result "parallel" "CLI" "FAILED" "Could not create temporary worker directory" "0.0s" \
+      "AIup could not create a private temporary directory for parallel worker results. Check temporary-directory permissions and available disk space."
+    return 1
+  }
+  for target in "${targets[@]}"; do
+    should_run "$target" "cli" || continue
+    PARALLEL_BATCH+=("$target")
+    if (( ${#PARALLEL_BATCH[@]} >= JOBS )); then run_parallel_batch; fi
+  done
+  run_parallel_batch
+  rm -rf "$PARALLEL_TMP"
+  PARALLEL_TMP=""
+}
+
+# ==============================================================================
 # MAIN EXECUTION
 # ==============================================================================
 if [[ $LIST_ONLY -eq 1 ]]; then
@@ -2413,6 +2590,12 @@ if [[ $SELF_ONLY -eq 0 && "$OUTPUT_FORMAT" != "json" ]]; then
 fi
 
 [[ $SELF_ONLY -eq 0 ]] && preauth_sudo_if_safe || true
+
+if (( JOBS > 1 )) && [[ "${AIUP_PARALLEL_WORKER:-0}" != "1" && $SELF_ONLY -eq 0 ]]; then
+  if run_parallel_targets; then
+    SKIP_TARGETS+=(agy claude codex mimo kilo goose)
+  fi
+fi
 
 # ==============================================================================
 # SECTION 1: CLI HARNESSES & AGENTS
@@ -2886,7 +3069,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       run_winget_app "opencode-desktop" "OpenCode Desktop App" "DESKTOP" "Anomaly.OpenCode.Desktop" "$curr_v" || wg_rc=$?
       if [[ $wg_rc -eq 2 ]]; then
         log_step "Querying OpenCode release manifest (latest.yml)..."
-        yml_data=$(curl -fsSL --connect-timeout 4 https://github.com/anomalyco/opencode/releases/latest/download/latest.yml 2>/dev/null | strip_cr || true)
+        { yml_data="$(capture_progress 3 curl -fsSL --connect-timeout 4 --max-time 30 https://github.com/anomalyco/opencode/releases/latest/download/latest.yml)" || true; } 4>&1
+        yml_data="$(printf '%s\n' "$yml_data" | strip_cr)"
         win_asset="opencode-desktop-win-x64.exe"
         [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]] && win_asset="opencode-desktop-win-arm64.exe"
         latest_tag=""
@@ -2971,7 +3155,7 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
       else
         log_step "Inspecting local $(upper "$linux_pkg_type") installation (v${curr_v})..."
         log_step "Querying OpenCode release manifest (latest-linux.yml)..."
-        yml_data=$(curl -fsSL --connect-timeout 4 https://github.com/anomalyco/opencode/releases/latest/download/latest-linux.yml 2>/dev/null || true)
+        { yml_data="$(capture_progress 3 curl -fsSL --connect-timeout 4 --max-time 30 https://github.com/anomalyco/opencode/releases/latest/download/latest-linux.yml)" || true; } 4>&1
         latest_tag=""
         expected_sha512=""
         if [[ -n "$yml_data" ]]; then
@@ -2983,7 +3167,8 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
           ' | tr -d "'\"")
         else
           log_step "Falling back to GitHub releases API..."
-          latest_tag=$(curl -s --connect-timeout 4 https://api.github.com/repos/anomalyco/opencode/releases/latest 2>/dev/null | json_get_stdin "tag_name" | sed 's/^v//')
+          { latest_tag="$(capture_progress 3 curl -fsSL --connect-timeout 4 --max-time 30 https://api.github.com/repos/anomalyco/opencode/releases/latest)" || true; } 4>&1
+          latest_tag="$(printf '%s\n' "$latest_tag" | json_get_stdin "tag_name" | sed 's/^v//')"
         fi
 
         if [[ -z "$latest_tag" ]]; then
@@ -3829,6 +4014,29 @@ print_skip_reasons() {
 
 if [[ $count_skipped -gt 0 ]]; then
   print_skip_reasons
+fi
+
+print_failure_reasons() {
+  local i reason wrap_width=100 wrap_text_col
+  if [[ -t 1 ]]; then
+    wrap_width="$(tput cols 2>/dev/null || true)"
+    [[ "$wrap_width" =~ ^[0-9]+$ ]] || wrap_width=100
+  fi
+  (( wrap_width < 60 )) && wrap_width=100
+  wrap_text_col=$(( wrap_width - 14 ))
+  echo -e "${BOLD}${RED}✖ Failed — why, and how to investigate${RESET}"
+  for i in "${!REPORT_NAMES[@]}"; do
+    [[ "${REPORT_STATUS[$i]}" == "FAILED" ]] || continue
+    reason="${REPORT_REASONS[$i]:-${REPORT_DETAILS[$i]:-No diagnostic was recorded.}}"
+    echo -e "  ${RED}•${RESET} ${BOLD}${REPORT_NAMES[$i]}${RESET} ${DIM}(${REPORT_TYPES[$i]})${RESET} — ${REPORT_DETAILS[$i]}"
+    printf '      Why:  %s\n' "$(printf '%s\n' "$reason" | fold -s -w "$wrap_text_col" | sed -e 's/[[:space:]]*$//' | sed 's/^/            /' | sed '1s/^            //')"
+    printf '      Next: Retry only this target with aiup -o %s; if it repeats, share this reason and any target-native logs.\n' "${REPORT_NAMES[$i]}"
+  done
+  echo ""
+}
+
+if [[ $count_failed -gt 0 ]]; then
+  print_failure_reasons
 fi
 
 # Desktop Notification (if in active GUI session)
