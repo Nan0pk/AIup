@@ -61,7 +61,7 @@ assert_eq() {
     ((PASS++)) || true
   else
     echo "FAIL: $name (expected '$expected', got '$actual')" >&2
-    FAILURES+=("$name")
+    FAILURES+=("$name: expected [$expected], got [$actual]")
     ((FAIL++)) || true
   fi
 }
@@ -202,6 +202,7 @@ bash -c '
 set -uo pipefail
 eval "$(sed -n -e "/^OUTPUT_FORMAT=/p" -e "/^stream_progress()/,/^}/p" "'"$AIUP"'")"
 OUTPUT_FORMAT="text" BOLD="" DIM="" RESET="" GRAY=""
+PYTHON_CMD=()
 '"$PY_BIN"' -c "import time
 for i in range(25):
     print(f\"line {i}\", flush=True)
@@ -210,9 +211,10 @@ for i in range(25):
 assert_eq "stream_progress drains without SIGPIPE" "0" "$rc"
 
 # Long quiet operations now emit periodic text-mode liveness heartbeats.
-heartbeat_out="$(bash -c '
+heartbeat_out="$(PY_TEST="$PY_BIN" bash -c '
 set -uo pipefail
 eval "$(sed -n "/^stream_progress()/,/^}/p" "$1")"
+PYTHON_CMD=("$PY_TEST")
 OUTPUT_FORMAT=text
 sleep 7 | stream_progress 3
 ' bash "$AIUP")"
@@ -231,6 +233,7 @@ progress_rc=0
 progress_out="$(LC_ALL="${progress_locale:-C}" bash -c '
 set -uo pipefail
 eval "$(sed -n "/^stream_progress()/,/^}/p" "$1")"
+PYTHON_CMD=()
 OUTPUT_FORMAT=text
 printf "\033[31mfirst\033[0m\rsecond\n" | stream_progress 3
 ' bash "$AIUP" 2>&1)" || progress_rc=$?

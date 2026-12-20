@@ -699,18 +699,23 @@ stream_progress() {
       [[ "$columns" =~ ^[0-9]+$ ]] || columns=80
       if (( columns < 32 )); then live=0; fi
     fi
-    if (( live )) && [[ "$capture" != "may-prompt" ]]; then
-      read_timeout=(-t 1)
-    elif (( !live )); then
-      # Piped/redirected runs need liveness too: print a quiet heartbeat rather
-      # than draining a long installer silently after the bounded preview.
-      read_timeout=(-t 5)
+    if [[ ${#PYTHON_CMD[@]} -eq 0 ]]; then
+      if (( live )) && [[ "$capture" != "may-prompt" ]]; then
+        read_timeout=(-t 1)
+      elif (( !live )); then
+        # Fallback for minimal systems without Python: poll the input stream.
+        read_timeout=(-t 5)
+      fi
     fi
   fi
 
   while true; do
     rc=0
     IFS= read -r ${read_timeout[@]+"${read_timeout[@]}"} line || rc=$?
+    if (( rc == 0 )) && [[ "$line" == "__AIUP_PROGRESS_HEARTBEAT__" ]]; then
+      rc=129
+      line=""
+    fi
     if (( rc > 128 )); then
       # Bash can return a partial line on timeout. Join it to the next read.
       pending+="$line"
@@ -786,17 +791,36 @@ stream_progress() {
       ((count++)) || true
     fi
   done < <(
-    if (( live )) && command -v stdbuf &>/dev/null; then
-      stdbuf -o0 tr '\r' '\n'
-    elif (( live )) && [[ -n "${PYTHON_CMD[0]:-}" ]]; then
+    if [[ "$OUTPUT_FORMAT" != "json" && ${#PYTHON_CMD[@]} -gt 0 ]]; then
+      if (( live )); then interval=1; else interval=5; fi
       "${PYTHON_CMD[@]}" -u -c '
-import os, sys
+import os, select, sys
+interval = float(sys.argv[1])
+fd = sys.stdin.buffer.fileno()
+buf = b""
 while True:
-    chunk = os.read(0, 4096)
+    ready, _, _ = select.select([fd], [], [], interval)
+    if not ready:
+        if buf:
+            sys.stdout.buffer.write(buf + b"\n")
+            buf = b""
+        sys.stdout.write("__AIUP_PROGRESS_HEARTBEAT__\n")
+        sys.stdout.flush()
+        continue
+    chunk = os.read(fd, 4096)
     if not chunk:
+        if buf:
+            sys.stdout.buffer.write(buf + b"\n")
+            sys.stdout.flush()
         break
-    sys.stdout.buffer.write(chunk.replace(b"\r", b"\n"))
-'
+    buf += chunk.replace(b"\r", b"\n")
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        sys.stdout.buffer.write(line + b"\n")
+        sys.stdout.flush()
+' "$interval"
+    elif (( live )) && command -v stdbuf &>/dev/null; then
+      stdbuf -o0 tr '\r' '\n'
     else
       tr '\r' '\n'
     fi
