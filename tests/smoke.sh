@@ -337,8 +337,11 @@ cp "$AIUP_SELF_UPDATE_FIXTURE" "$out"
 MOCK_CURL
 chmod +x "$self_mock_bin/curl"
 self_version="$(sed -nE 's/^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$AIUP")"
+self_update_rc=0
 self_update_json="$(HOME="$self_home" PATH="$self_mock_bin:$PATH" AIUP_SELF_UPDATE_FIXTURE="$self_update_fixture" \
-  "$self_bin/aiup" --self-update --json)"
+  "$self_bin/aiup" --self-update --json 2>"$self_home/self-update.stderr")" || self_update_rc=$?
+self_update_stderr="$(cat "$self_home/self-update.stderr" 2>/dev/null || true)"
+assert_eq "same-version self-update command succeeds" "0" "$self_update_rc${self_update_stderr:+: $self_update_stderr}"
 self_update_count="$(printf '%s' "$self_update_json" | json_field 'counts.updated')"
 self_update_detail="$(printf '%s' "$self_update_json" | json_field 'results.0.details')"
 assert_eq "self-update refreshes changed code at the same version" "1" "$self_update_count"
