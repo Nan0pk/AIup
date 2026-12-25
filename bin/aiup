@@ -3177,6 +3177,12 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
             dur="$(elapsed_since "$t_start")"
             log_card_end "UPDATE AVAIL" "v${curr_v} → v${latest_tag}" "$dur"
             record_result "opencode-desktop" "DESKTOP" "UPDATE AVAIL" "v${latest_tag}" "$dur"
+          elif [[ -z "$expected_sha512" ]]; then
+            # Never install what cannot be verified: the manifest was unreachable or
+            # does not list this package.
+            dur="$(elapsed_since "$t_start")"
+            log_card_end "FAILED" "No published SHA-512 for v${latest_tag}; not installing" "$dur"
+            record_result "opencode-desktop" "DESKTOP" "FAILED" "No checksum available" "$dur"
           else
             exe_cache="${LOCALAPPDATA_DIR}/@opencode-aidesktop-updater/pending/${win_asset}"
             mkdir -p "$(dirname "$exe_cache")"
@@ -3265,6 +3271,12 @@ if [[ "$FILTER_TYPE" == "all" || "$FILTER_TYPE" == "desktop" ]]; then
             dur="$(elapsed_since "$t_start")"
             log_card_end "UPDATE AVAIL" "v${curr_v} → v${latest_tag}" "$dur"
             record_result "opencode-desktop" "DESKTOP" "UPDATE AVAIL" "v${latest_tag}" "$dur"
+          elif [[ -z "$expected_sha512" ]]; then
+            # Never install what cannot be verified: the manifest was unreachable or
+            # does not list this package.
+            dur="$(elapsed_since "$t_start")"
+            log_card_end "FAILED" "No published SHA-512 for v${latest_tag}; not installing" "$dur"
+            record_result "opencode-desktop" "DESKTOP" "FAILED" "No checksum available" "$dur"
           elif [[ "$linux_pkg_type" == "appimage" ]]; then
             appimg_dest="$(find_first_appimage 'OpenCode*.AppImage' 'opencode*.AppImage')"
             appimg_url="https://github.com/anomalyco/opencode/releases/download/v${latest_tag}/${linux_asset}"

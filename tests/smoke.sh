@@ -639,6 +639,38 @@ assert_eq "hermes update flags adapt to the installed build" \
 argparse" "$flags_out"
 rm -rf "$flags_tmp"
 
+# An installer without a published checksum must be refused, not installed unverified.
+if [[ "$(uname -s)" == "Linux" ]]; then
+  nosum_tmp="$(mktemp -d)"
+  mkdir -p "$nosum_tmp/bin" "$nosum_tmp/home/Applications"
+  printf '#!/bin/sh\necho 1.0.0\n' > "$nosum_tmp/home/Applications/OpenCode-1.0.0.AppImage"
+  chmod +x "$nosum_tmp/home/Applications/OpenCode-1.0.0.AppImage"
+  cp "$nosum_tmp/home/Applications/OpenCode-1.0.0.AppImage" "$nosum_tmp/original"
+  # The manifest is unreachable, the releases API answers, and any download "succeeds".
+  cat > "$nosum_tmp/bin/curl" <<'CURL'
+#!/bin/sh
+echo "$*" >> "$CURL_LOG"
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+case "$*" in
+  *latest-linux.yml*) exit 22 ;;
+  *api.github.com*) echo '{"tag_name":"v99.0.0"}' ;;
+  *) [ -n "$out" ] && echo unverified > "$out" ;;
+esac
+CURL
+  chmod +x "$nosum_tmp/bin/curl"
+  nosum_out="$(HOME="$nosum_tmp/home" CURL_LOG="$nosum_tmp/log" PATH="$nosum_tmp/bin:$PATH" \
+    bash "$AIUP" -o opencode-desktop --no-clean --no-sudo 2>&1 || true)"
+  nosum_refused=no
+  [[ "$nosum_out" == *"No published SHA-512"* ]] && nosum_refused=yes
+  assert_eq "an installer without a checksum is refused" "yes" "$nosum_refused"
+  assert_eq "an installer without a checksum is never downloaded" "0" \
+    "$(grep -c 'releases/download' "$nosum_tmp/log" || true)"
+  assert_eq "the installed app is left untouched" "same" \
+    "$(cmp -s "$nosum_tmp/original" "$nosum_tmp/home/Applications/OpenCode-1.0.0.AppImage" && echo same || echo changed)"
+  rm -rf "$nosum_tmp"
+fi
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [[ $FAIL -gt 0 && "${GITHUB_ACTIONS:-}" == "true" ]]; then
