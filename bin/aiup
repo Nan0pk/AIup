@@ -9,6 +9,9 @@ set -uo pipefail
 
 VERSION="1.3.2"
 ORIGINAL_ARGS=("$@")
+# PowerShell can pass a native Windows path to Git Bash. Keep the original
+# source path so it can be normalized before any directory/name splitting.
+AIUP_ENGINE_SOURCE="${BASH_SOURCE[0]:-$0}"
 
 # Detect Operating System & Architecture (preserve Windows $env:OS for child processes)
 HOST_OS="$(uname -s)"
@@ -156,6 +159,23 @@ to_posix_path() {
     printf '%s\n' "$p"
   fi
 }
+
+# Resolve the running engine to one absolute POSIX path. In particular, do not
+# derive a directory and filename from a native C:\... path: Bash's dirname and
+# ${path##*/} only recognize '/' separators, which used to make parallel
+# workers launch a path like /c/.../bin/C:\...\bin\aiup.
+resolve_engine_path() {
+  local source_path engine_dir
+  source_path="$(to_posix_path "$1")"
+  if [[ $IS_WINDOWS -eq 1 ]]; then
+    # Also handle a cygpath failure without leaving backslashes in the path.
+    source_path="${source_path//\\//}"
+  fi
+  engine_dir="$(cd "$(dirname "$source_path")" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s\n' "$engine_dir" "${source_path##*/}"
+}
+
+AIUP_ENGINE_PATH="$(resolve_engine_path "$AIUP_ENGINE_SOURCE")" || AIUP_ENGINE_PATH="$AIUP_ENGINE_SOURCE"
 
 # How many terminal columns a string occupies.
 #
@@ -2416,8 +2436,8 @@ self_update_aiup() {
     return 0
   fi
   local source_dir installed staged latest dur start content_changed update_note
-  source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || return 0
-  installed="$source_dir/${BASH_SOURCE[0]##*/}"
+  source_dir="$(dirname "$AIUP_ENGINE_PATH")" || return 0
+  installed="$AIUP_ENGINE_PATH"
   if [[ "$installed" == "$source_dir/uai" && -L "$installed" && "$installed" -ef "$source_dir/aiup" ]]; then
     installed="$source_dir/aiup"
   fi
@@ -2487,7 +2507,7 @@ self_update_aiup() {
 # Only a small allowlist of independent, tool-owned CLI self-updaters runs in
 # parallel. Package managers, desktop installers, shared environments, and
 # housekeeping stay sequential to avoid package/cache locks and file races.
-AIUP_PARALLEL_ENGINE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/${BASH_SOURCE[0]##*/}"
+AIUP_PARALLEL_ENGINE="$AIUP_ENGINE_PATH"
 PARALLEL_TMP=""
 
 parallel_scope() {
