@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="1.3.2"
+VERSION="1.3.3"
 ORIGINAL_ARGS=("$@")
 # PowerShell can pass a native Windows path to Git Bash. Keep the original
 # source path so it can be normalized before any directory/name splitting.
@@ -129,6 +129,8 @@ DO_CLEANUP=1
 NPM_DID_UPDATE=0
 SUDO_KEEP_ALIVE_PID=""
 AIUP_PROGRESS_FILE=""
+AIUP_SELF_UPDATE_FAILED=0
+AIUP_SELF_UPDATE_ERROR=""
 declare -a ONLY_TARGETS=()
 declare -a SKIP_TARGETS=()
 declare -a PYTHON_CMD=()
@@ -285,6 +287,16 @@ run_py() {
   "${PYTHON_CMD[@]}" "$@"
 }
 
+json_runtime_available() {
+  (( ${#PYTHON_CMD[@]} > 0 )) && return 0
+  command -v jq &>/dev/null && jq --version &>/dev/null
+}
+
+jq_array_from_args() {
+  command -v jq &>/dev/null || return 1
+  jq -cn --args '$ARGS.positional' -- "$@"
+}
+
 # Initialize Python early when present
 detect_python || true
 
@@ -404,7 +416,7 @@ usage() {
   echo -e "    ${CYAN}-v, --version${RESET}         Show version number"
   echo -e "    ${CYAN}-l, --list${RESET}            List detected CLI and Desktop AI apps & versions"
   echo -e "    ${CYAN}--self-update${RESET}         Update AIup only"
-  echo -e "    ${CYAN}-c, --check${RESET}           Non-mutating check for available updates/debloat"
+  echo -e "    ${CYAN}-c, --check${RESET}           Check targets (AIup may self-update first)"
   echo -e "    ${CYAN}-C, --clean${RESET}           Run housekeeping, cache purge & debloat scope only"
   echo -e "    ${CYAN}--no-clean${RESET}            Skip post-update housekeeping and cache debloat"
   echo -e "    ${CYAN}-S, --sudo${RESET}            Pre-authenticate sudo at startup (if safe) for unattended sync"
@@ -866,7 +878,42 @@ is_version_gt() {
     py="python3"
   elif command -v python &>/dev/null && python -c "import re, sys" &>/dev/null; then
     py="python"
-  else
+  fi
+  if [[ -z "$py" ]]; then
+    # Keep self-update usable on minimal Git Bash installations. This mirrors
+    # the Python comparator above: numeric components, then stable vs prerelease.
+    local LC_ALL=C
+    candidate="$(printf '%s' "$candidate" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^[vV]*//')"
+    current="$(printf '%s' "$current" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^[vV]*//')"
+    local candidate_main="${candidate%%-*}" current_main="${current%%-*}"
+    local candidate_pre="" current_pre=""
+    [[ "$candidate" == *-* ]] && candidate_pre="${candidate#*-}"
+    [[ "$current" == *-* ]] && current_pre="${current#*-}"
+    local -a candidate_parts=() current_parts=()
+    local part i candidate_number current_number
+    while IFS= read -r part; do
+      [[ -n "$part" ]] && candidate_parts+=("$part")
+    done < <(printf '%s' "$candidate_main" | grep -oE '[0-9]+' || true)
+    while IFS= read -r part; do
+      [[ -n "$part" ]] && current_parts+=("$part")
+    done < <(printf '%s' "$current_main" | grep -oE '[0-9]+' || true)
+    for ((i = 0; i < ${#candidate_parts[@]} || i < ${#current_parts[@]}; i++)); do
+      (( i >= ${#candidate_parts[@]} )) && return 1
+      (( i >= ${#current_parts[@]} )) && return 0
+      candidate_number="${candidate_parts[$i]}"
+      current_number="${current_parts[$i]}"
+      (( 10#$candidate_number > 10#$current_number )) && return 0
+      (( 10#$candidate_number < 10#$current_number )) && return 1
+    done
+    local candidate_stable=1 current_stable=1
+    [[ -n "$candidate_pre" ]] && candidate_stable=0
+    [[ -n "$current_pre" ]] && current_stable=0
+    if (( candidate_stable != current_stable )); then
+      (( candidate_stable > current_stable )) && return 0
+      return 1
+    fi
+    [[ "$candidate_pre" == "$current_pre" ]] && return 1
+    [[ "$candidate_pre" > "$current_pre" ]] && return 0
     return 1
   fi
   "$py" -c '
@@ -1995,6 +2042,49 @@ summarize_list_items() {
   fi
 }
 
+emit_inventory_json() {
+  if (( ${#PYTHON_CMD[@]} > 0 )); then
+    run_py -c '
+import json, sys
+keys_cli = ["agy", "claude", "codex", "hermes", "opencode", "mimo", "kilo", "goose", "uv_tools", "pip_ai", "npm_globals", "ollama", "lms"]
+keys_desk = ["chatgpt", "opencode_desktop", "aionui", "antigravity_desktop", "zcode", "copilot", "claude_desktop", "codex_desktop", "cowork_os", "orkas", "hermes_desktop"]
+data = {
+    "version": sys.argv[1],
+    "os": sys.argv[2],
+    "arch": sys.argv[3],
+    "pkg_manager": sys.argv[4],
+    "cli_harnesses": dict(zip(keys_cli, sys.argv[5:18])),
+    "desktop_apps": dict(zip(keys_desk, sys.argv[18:29])),
+}
+print(json.dumps(data, indent=2))
+' "$@"
+    return
+  fi
+  command -v jq &>/dev/null || return 1
+  jq -n \
+    --arg version "$1" --arg os "$2" --arg arch "$3" --arg pkg_manager "$4" \
+    --args '
+      $ARGS.positional as $v |
+      {
+        version: $version,
+        os: $os,
+        arch: $arch,
+        pkg_manager: $pkg_manager,
+        cli_harnesses: {
+          agy: $v[0], claude: $v[1], codex: $v[2], hermes: $v[3],
+          opencode: $v[4], mimo: $v[5], kilo: $v[6], goose: $v[7],
+          uv_tools: $v[8], pip_ai: $v[9], npm_globals: $v[10],
+          ollama: $v[11], lms: $v[12]
+        },
+        desktop_apps: {
+          chatgpt: $v[13], opencode_desktop: $v[14], aionui: $v[15],
+          antigravity_desktop: $v[16], zcode: $v[17], copilot: $v[18],
+          claude_desktop: $v[19], codex_desktop: $v[20], cowork_os: $v[21],
+          orkas: $v[22], hermes_desktop: $v[23]
+        }
+      }' -- "${@:5}"
+}
+
 list_harnesses() {
   local v_agy v_claude v_codex v_hermes v_opencode v_mimo v_kilo v_goose v_uv v_pip v_npm v_ollama v_lms
   local v_chatgpt v_opencode_desk v_aionui v_ag_desk v_zcode v_copilot v_claude_desk v_codex_desk v_cowork v_orkas v_hermes_desk
@@ -2028,24 +2118,14 @@ list_harnesses() {
   v_hermes_desk="$(get_version hermes-desktop)"
 
   if [[ "$OUTPUT_FORMAT" == "json" ]]; then
-    run_py -c '
-import json, sys
-keys_cli = ["agy", "claude", "codex", "hermes", "opencode", "mimo", "kilo", "goose", "uv_tools", "pip_ai", "npm_globals", "ollama", "lms"]
-keys_desk = ["chatgpt", "opencode_desktop", "aionui", "antigravity_desktop", "zcode", "copilot", "claude_desktop", "codex_desktop", "cowork_os", "orkas", "hermes_desktop"]
-data = {
-    "version": sys.argv[1],
-    "os": sys.argv[2],
-    "arch": sys.argv[3],
-    "pkg_manager": sys.argv[4],
-    "cli_harnesses": dict(zip(keys_cli, sys.argv[5:18])),
-    "desktop_apps": dict(zip(keys_desk, sys.argv[18:29])),
-}
-print(json.dumps(data, indent=2))
-' \
+    if ! emit_inventory_json \
       "$VERSION" "$HOST_OS" "$ARCH" "$PKG_MGR" \
       "$v_agy" "$v_claude" "$v_codex" "$v_hermes" "$v_opencode" "$v_mimo" "$v_kilo" "$v_goose" "$v_uv" "$v_pip" "$v_npm" "$v_ollama" "$v_lms" \
-      "$v_chatgpt" "$v_opencode_desk" "$v_aionui" "$v_ag_desk" "$v_zcode" "$v_copilot" "$v_claude_desk" "$v_codex_desk" "$v_cowork" "$v_orkas" "$v_hermes_desk"
-    exit 0
+      "$v_chatgpt" "$v_opencode_desk" "$v_aionui" "$v_ag_desk" "$v_zcode" "$v_copilot" "$v_claude_desk" "$v_codex_desk" "$v_cowork" "$v_orkas" "$v_hermes_desk"; then
+      printf '%s\n' 'aiup: could not generate inventory JSON; Python 3 or jq is required.' >&2
+      exit 1
+    fi
+    exit "${AIUP_SELF_UPDATE_FAILED:-0}"
   fi
 
   local uv_summary pip_summary npm_summary
@@ -2097,7 +2177,7 @@ print(json.dumps(data, indent=2))
   printf "  │ %-24s │ %-26s │ %-14s │\n" "Hermes Desktop UI" "UI (hermes/MSIX)" "${v_hermes_desk:0:14}"
   echo -e "  ╰──────────────────────────┴────────────────────────────┴────────────────╯"
   echo ""
-  exit 0
+  exit "${AIUP_SELF_UPDATE_FAILED:-0}"
 }
 
 # Shared updater helper for CLI self-updaters without a --check dry-run mode
@@ -2428,8 +2508,9 @@ sync_git_desktop_repo() {
 }
 
 self_update_aiup() {
+  # This is a preflight for every operational mode, not only update mode.
+  # Parallel workers skip it because the parent already performed the preflight.
   [[ "${AIUP_PARALLEL_WORKER:-0}" == "1" ]] && return 0
-  [[ "$MODE_LABEL" == "update" ]] || return 0
   if [[ -n "${AIUP_SELF_UPDATED_FROM:-}" ]]; then
     record_result "aiup" "CLI" "UPDATED" "${AIUP_SELF_UPDATE_DETAILS:-v$AIUP_SELF_UPDATED_FROM → v$VERSION}" "${AIUP_SELF_UPDATE_DURATION:-0.0s}"
     unset AIUP_SELF_UPDATED_FROM AIUP_SELF_UPDATE_DURATION AIUP_SELF_UPDATE_DETAILS
@@ -2446,14 +2527,18 @@ self_update_aiup() {
      ! ( "$installed" == */aiup || "$installed" == */uai ) ||
      ! -f "$installed" || -L "$installed" || ! -O "$installed" ]]; then
     if [[ $SELF_ONLY -eq 1 ]]; then
+      AIUP_SELF_UPDATE_FAILED=1
+      AIUP_SELF_UPDATE_ERROR="Install with the project installer"
       log_card_end "FAILED" "Self-update requires an installer-managed copy in ~/.local/bin" "0.0s"
       record_result "aiup" "CLI" "FAILED" "Install with the project installer" "0.0s"
     fi
     return 0
   fi
-  if ! command -v curl &>/dev/null || (( ${#PYTHON_CMD[@]} == 0 )); then
-    log_card_end "FAILED" "Self-update requires curl and Python" "0.0s"
-    record_result "aiup" "CLI" "FAILED" "Missing curl or Python" "0.0s"
+  if ! command -v curl &>/dev/null; then
+    AIUP_SELF_UPDATE_FAILED=1
+    AIUP_SELF_UPDATE_ERROR="Missing curl"
+    log_card_end "FAILED" "Self-update requires curl" "0.0s"
+    record_result "aiup" "CLI" "FAILED" "Missing curl" "0.0s"
     return 0
   fi
 
@@ -2497,6 +2582,8 @@ self_update_aiup() {
 
   [[ -z "$staged" ]] || rm -f "$staged"
   dur="$(elapsed_since "$start")"
+  AIUP_SELF_UPDATE_FAILED=1
+  AIUP_SELF_UPDATE_ERROR="Self-update failed"
   log_card_end "FAILED" "Self-update failed; continuing with v$VERSION" "$dur"
   record_result "aiup" "CLI" "FAILED" "Self-update failed" "$dur"
 }
@@ -2526,11 +2613,28 @@ parallel_safe_target() {
 }
 
 parallel_json_count() {
-  run_py -c 'import json,sys; print(len(json.load(open(sys.argv[1], encoding="utf-8")).get("results", [])))' "$1" 2>/dev/null
+  if (( ${#PYTHON_CMD[@]} > 0 )); then
+    run_py -c 'import json,sys; print(len(json.load(open(sys.argv[1], encoding="utf-8")).get("results", [])))' "$1" 2>/dev/null
+    return
+  fi
+  command -v jq &>/dev/null || return 1
+  jq -er 'if ((.results | type) == "array") then (.results | length) else error("results must be an array") end' "$1" 2>/dev/null | strip_cr
+  return "${PIPESTATUS[0]}"
 }
 
 parallel_json_field() {
-  run_py -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); r=d["results"][int(sys.argv[2])]; v=r.get(sys.argv[3], ""); print(v if isinstance(v,str) else "")' "$1" "$2" "$3" 2>/dev/null
+  if (( ${#PYTHON_CMD[@]} > 0 )); then
+    run_py -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); r=d["results"][int(sys.argv[2])]; v=r.get(sys.argv[3], ""); print(v if isinstance(v,str) else "")' "$1" "$2" "$3" 2>/dev/null
+    return
+  fi
+  command -v jq &>/dev/null || return 1
+  jq -er --argjson row "$2" --arg key "$3" '
+    .results[$row] as $result |
+    if ($result | type) == "object" then
+      if ($result[$key] | type) == "string" then $result[$key] else "" end
+    else "" end
+  ' "$1" 2>/dev/null | strip_cr
+  return "${PIPESTATUS[0]}"
 }
 
 parallel_collect_target() {
@@ -2671,11 +2775,24 @@ finish_parallel_targets() {
 # ==============================================================================
 # MAIN EXECUTION
 # ==============================================================================
+# JSON output has an explicit runtime requirement. In particular, do not let a
+# missing interpreter turn a worker's empty stdout into a successful JSON run.
+if [[ "$OUTPUT_FORMAT" == "json" ]] && ! json_runtime_available; then
+  printf '%s\n' 'aiup: --json requires Python 3 or jq on PATH.' >&2
+  exit 2
+fi
+
+# Self-update is a preflight for every valid operational mode. Help, version,
+# argument-error, and missing-JSON-runtime exits happen before this point.
+self_update_aiup
+
+if [[ $LIST_ONLY -eq 1 && ${AIUP_SELF_UPDATE_FAILED:-0} -eq 1 && "$OUTPUT_FORMAT" == "json" ]]; then
+  printf 'aiup: self-update failed: %s\n' "${AIUP_SELF_UPDATE_ERROR:-unknown error}" >&2
+fi
 if [[ $LIST_ONLY -eq 1 ]]; then
   list_harnesses
 fi
 
-self_update_aiup
 if [[ $SELF_ONLY -eq 1 ]]; then
   FILTER_TYPE="self"
   MODE_LABEL="self-update"
@@ -2686,7 +2803,7 @@ if [[ $SELF_ONLY -eq 0 && "$OUTPUT_FORMAT" != "json" ]]; then
   # Pad by display width, not character count: the leading emoji is two
   # columns wide but printf counts it as one, which skews the right border.
   if [[ "$MODE_LABEL" == "check" ]]; then
-    banner_txt="🔍 [CHECK MODE] Non-mutating scan (${FILTER_TYPE})..."
+    banner_txt="🔍 [CHECK MODE] Target scan (${FILTER_TYPE})..."
     printf "${BOLD}${CYAN}│${RESET}  ${YELLOW}%s${RESET}  ${BOLD}${CYAN}│${RESET}\n" "$(pad_display "$banner_txt" 58)"
   elif [[ "$MODE_LABEL" == "clean" ]]; then
     banner_txt="🧹 [CLEANUP MODE] Housekeeping & System Debloat..."
@@ -2701,7 +2818,12 @@ fi
 [[ $SELF_ONLY -eq 0 ]] && preauth_sudo_if_safe || true
 
 if (( JOBS > 1 )) && [[ "${AIUP_PARALLEL_WORKER:-0}" != "1" && $SELF_ONLY -eq 0 ]]; then
-  if run_parallel_targets; then
+  if ! json_runtime_available; then
+    # Workers communicate through JSON even for text runs. Without Python or
+    # jq, use the existing sequential updaters instead of failing with empty
+    # worker JSON after each updater has already run.
+    printf '%s\n' '  [parallel] Python 3 or jq unavailable; running eligible CLI updaters sequentially.'
+  elif run_parallel_targets; then
     SKIP_TARGETS+=(agy claude codex mimo kilo goose)
   fi
 fi
@@ -4022,61 +4144,154 @@ summary_outcome() {
   esac
 }
 
-if [[ "$OUTPUT_FORMAT" == "json" ]]; then
-  run_py -c '
+emit_json_report() {
+  if (( ${#PYTHON_CMD[@]} > 0 )); then
+    local -a report_args
+    report_args=(
+      "$VERSION" "$HOST_OS" "$ARCH" "$PKG_MGR" "$MODE_LABEL"
+      "$count_uptodate" "$count_updated" "$count_cleaned" "$count_cached"
+      "$count_avail" "$count_skipped" "$count_failed"
+    )
+    # Keep empty arrays valid with Bash 3.2 + nounset.
+    report_args+=("${#REPORT_NAMES[@]}")
+    [[ ${#REPORT_NAMES[@]} -eq 0 ]] || report_args+=("${REPORT_NAMES[@]}")
+    report_args+=("${#REPORT_TYPES[@]}")
+    [[ ${#REPORT_TYPES[@]} -eq 0 ]] || report_args+=("${REPORT_TYPES[@]}")
+    report_args+=("${#REPORT_STATUS[@]}")
+    [[ ${#REPORT_STATUS[@]} -eq 0 ]] || report_args+=("${REPORT_STATUS[@]}")
+    report_args+=("${#REPORT_DETAILS[@]}")
+    [[ ${#REPORT_DETAILS[@]} -eq 0 ]] || report_args+=("${REPORT_DETAILS[@]}")
+    report_args+=("${#REPORT_DURATIONS[@]}")
+    [[ ${#REPORT_DURATIONS[@]} -eq 0 ]] || report_args+=("${REPORT_DURATIONS[@]}")
+    report_args+=("${#REPORT_REASONS[@]}")
+    [[ ${#REPORT_REASONS[@]} -eq 0 ]] || report_args+=("${REPORT_REASONS[@]}")
+    run_py -c '
 import json, sys
 
-sep = "__AIUP_SEP__"
-names = sys.argv[6].split(sep) if sys.argv[6] else []
-types = sys.argv[7].split(sep) if sys.argv[7] else []
-statuses = sys.argv[8].split(sep) if sys.argv[8] else []
-details = sys.argv[9].split(sep) if sys.argv[9] else []
-durations = sys.argv[10].split(sep) if sys.argv[10] else []
-reasons = sys.argv[18].split(sep) if len(sys.argv) > 18 and sys.argv[18] else []
+args = iter(sys.argv[1:])
+version = next(args)
+os_name = next(args)
+arch = next(args)
+pkg_manager = next(args)
+mode = next(args)
+counts = [int(next(args)) for _ in range(7)]
+
+def take_array():
+    size = int(next(args))
+    return [next(args) for _ in range(size)]
+
+names = take_array()
+types = take_array()
+statuses = take_array()
+details = take_array()
+durations = take_array()
+reasons = take_array()
 
 results = []
-for i, (n, t, s, d, dur) in enumerate(zip(names, types, statuses, details, durations)):
-    if n:
-        row = {
-            "target": n,
-            "scope": t,
-            "status": s,
-            "details": d,
-            "duration": dur,
-        }
-        reason = reasons[i] if i < len(reasons) else ""
-        if reason:
-            row["reason"] = reason
-        results.append(row)
+for i, name in enumerate(names):
+    if not name:
+        continue
+    row = {
+        "target": name,
+        "scope": types[i] if i < len(types) else "",
+        "status": statuses[i] if i < len(statuses) else "",
+        "details": details[i] if i < len(details) else "",
+        "duration": durations[i] if i < len(durations) else "",
+    }
+    reason = reasons[i] if i < len(reasons) else ""
+    if reason:
+        row["reason"] = reason
+    results.append(row)
 
 summary = {
-    "version": sys.argv[1],
-    "os": sys.argv[2],
-    "arch": sys.argv[3],
-    "pkg_manager": sys.argv[4],
-    "mode": sys.argv[5],
+    "version": version,
+    "os": os_name,
+    "arch": arch,
+    "pkg_manager": pkg_manager,
+    "mode": mode,
     "counts": {
         "total": len(results),
-        "up_to_date": int(sys.argv[11]),
-        "updated": int(sys.argv[12]),
-        "cleaned": int(sys.argv[13]),
-        "cached": int(sys.argv[14]),
-        "available": int(sys.argv[15]),
-        "skipped": int(sys.argv[16]),
-        "failed": int(sys.argv[17]),
+        "up_to_date": counts[0],
+        "updated": counts[1],
+        "cleaned": counts[2],
+        "cached": counts[3],
+        "available": counts[4],
+        "skipped": counts[5],
+        "failed": counts[6],
     },
     "results": results,
 }
 print(json.dumps(summary, indent=2))
-' \
-    "$VERSION" "$HOST_OS" "$ARCH" "$PKG_MGR" "$MODE_LABEL" \
-    "$(printf "%s__AIUP_SEP__" "${REPORT_NAMES[@]:-}")" \
-    "$(printf "%s__AIUP_SEP__" "${REPORT_TYPES[@]:-}")" \
-    "$(printf "%s__AIUP_SEP__" "${REPORT_STATUS[@]:-}")" \
-    "$(printf "%s__AIUP_SEP__" "${REPORT_DETAILS[@]:-}")" \
-    "$(printf "%s__AIUP_SEP__" "${REPORT_DURATIONS[@]:-}")" \
-    "$count_uptodate" "$count_updated" "$count_cleaned" "$count_cached" "$count_avail" "$count_skipped" "$count_failed" \
-    "$(printf "%s__AIUP_SEP__" "${REPORT_REASONS[@]:-}")"
+' "${report_args[@]}"
+    return
+  fi
+
+  command -v jq &>/dev/null || return 1
+  local names types statuses details durations reasons
+  names='[]'; types='[]'; statuses='[]'; details='[]'; durations='[]'; reasons='[]'
+  if (( ${#REPORT_NAMES[@]} > 0 )); then
+    names="$(jq_array_from_args "${REPORT_NAMES[@]}")" || return 1
+  fi
+  if (( ${#REPORT_TYPES[@]} > 0 )); then
+    types="$(jq_array_from_args "${REPORT_TYPES[@]}")" || return 1
+  fi
+  if (( ${#REPORT_STATUS[@]} > 0 )); then
+    statuses="$(jq_array_from_args "${REPORT_STATUS[@]}")" || return 1
+  fi
+  if (( ${#REPORT_DETAILS[@]} > 0 )); then
+    details="$(jq_array_from_args "${REPORT_DETAILS[@]}")" || return 1
+  fi
+  if (( ${#REPORT_DURATIONS[@]} > 0 )); then
+    durations="$(jq_array_from_args "${REPORT_DURATIONS[@]}")" || return 1
+  fi
+  if (( ${#REPORT_REASONS[@]} > 0 )); then
+    reasons="$(jq_array_from_args "${REPORT_REASONS[@]}")" || return 1
+  fi
+  jq -n \
+    --arg version "$VERSION" --arg os "$HOST_OS" --arg arch "$ARCH" \
+    --arg pkg_manager "$PKG_MGR" --arg mode "$MODE_LABEL" \
+    --argjson names "$names" --argjson types "$types" --argjson statuses "$statuses" \
+    --argjson details "$details" --argjson durations "$durations" --argjson reasons "$reasons" \
+    --argjson up_to_date "$count_uptodate" --argjson updated "$count_updated" \
+    --argjson cleaned "$count_cleaned" --argjson cached "$count_cached" \
+    --argjson available "$count_avail" --argjson skipped "$count_skipped" \
+    --argjson failed "$count_failed" '
+      [
+        range(0; ($names | length)) as $i |
+        select($names[$i] != "") |
+        {
+          target: $names[$i],
+          scope: ($types[$i] // ""),
+          status: ($statuses[$i] // ""),
+          details: ($details[$i] // ""),
+          duration: ($durations[$i] // "")
+        } + (if ($reasons[$i] // "") != "" then {reason: $reasons[$i]} else {} end)
+      ] as $results |
+      {
+        version: $version,
+        os: $os,
+        arch: $arch,
+        pkg_manager: $pkg_manager,
+        mode: $mode,
+        counts: {
+          total: ($results | length),
+          up_to_date: $up_to_date,
+          updated: $updated,
+          cleaned: $cleaned,
+          cached: $cached,
+          available: $available,
+          skipped: $skipped,
+          failed: $failed
+        },
+        results: $results
+      }'
+}
+
+if [[ "$OUTPUT_FORMAT" == "json" ]]; then
+  if ! emit_json_report; then
+    printf '%s\n' 'aiup: could not generate JSON report; Python 3 or jq is required.' >&2
+    exit 1
+  fi
   [[ $count_failed -gt 0 ]] && exit 1
   exit 0
 fi
