@@ -648,6 +648,39 @@ no_python_installed_version="$(sed -nE 's/^VERSION="([^"]+)"$/\1/p' "$no_python_
 assert_eq "self-update succeeds without Python" "0" "$no_python_rc"
 assert_eq "self-update without Python installs the newest version" "$preflight_next_version" "$no_python_installed_version"
 
+# Exercise the Windows downloader fallback without depending on a host PowerShell.
+# The command shim makes curl unavailable only inside this isolated function test.
+powershell_fixture="$preflight_root/powershell-fixture"
+mkdir -p "$powershell_fixture"
+cat >"$powershell_fixture/powershell.exe" <<'MOCK'
+#!/bin/sh
+printf '%s\n' "$*" >> "$AIUP_PS_LOG"
+cp "$AIUP_PS_FIXTURE" "$AIUP_DOWNLOAD_OUT"
+MOCK
+chmod +x "$powershell_fixture/powershell.exe"
+powershell_staged="$preflight_root/powershell-staged"
+powershell_rc=0
+AIUP_PATH="$AIUP" AIUP_POWERSHELL="$powershell_fixture/powershell.exe" \
+  AIUP_PS_FIXTURE="$preflight_root/online-aiup" AIUP_PS_LOG="$preflight_root/powershell.log" \
+  AIUP_PS_OUT="$powershell_staged" bash -c '
+    set -uo pipefail
+    IS_WINDOWS=1
+    to_posix_path() { printf "%s\n" "$1"; }
+    to_native_path() { printf "%s\n" "$1"; }
+    stream_progress() { cat; }
+    command() {
+      if [[ "${1:-}" == "-v" && "${2:-}" == "curl" ]]; then return 1; fi
+      builtin command "$@"
+    }
+    eval "$(sed -n "/^find_powershell()/,/^}/p" "$AIUP_PATH")"
+    eval "$(sed -n "/^download_aiup_update()/,/^}/p" "$AIUP_PATH")"
+    download_aiup_update "$AIUP_PS_OUT"
+  ' || powershell_rc=$?
+powershell_cmp=0
+cmp -s "$preflight_root/online-aiup" "$powershell_staged" || powershell_cmp=$?
+assert_eq "self-update PowerShell fallback succeeds without curl" "0" "$powershell_rc"
+assert_eq "self-update PowerShell fallback downloads the engine" "0" "$powershell_cmp"
+
 # Inventory must retain valid JSON and return failure when its preflight fails.
 preflight_fail_mock="$preflight_root/fail-mock"
 preflight_fail_home="$preflight_root/fail-home"

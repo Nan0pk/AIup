@@ -96,7 +96,18 @@ version, argument-error, and missing-JSON-runtime exits do not perform updates.
 If the startup check fails, AIup continues with the requested operation; update,
 check, and cleanup summaries include the failure, while inventory reports the
 diagnostic on stderr and exits nonzero. Each code release should advance the
-patch version (for example, `1.3.3` → `1.3.4`).
+patch version (for example, `1.3.4` → `1.3.5`).
+
+On Windows, the Bash engine can use PowerShell's HTTPS client when `curl` is
+unavailable; Python is not needed for this fallback. If an older installed copy
+is stuck at the old combined curl/Python prerequisite error, bootstrap it once
+with the native launcher:
+
+```powershell
+& "$env:USERPROFILE\.local\bin\aiup.ps1" --self-update
+```
+
+This uses the installer-managed path and does not require `curl` or Python.
 
 Parallel runs show an animated worker-pool indicator, completion bar, active
 worker timers, and each worker's latest output; completed slots are marked and
