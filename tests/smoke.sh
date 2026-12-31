@@ -168,18 +168,13 @@ MOCK
   chmod +x "$pool_fixture/bin/$tool"
 done
 pool_rc=0
-pool_text="$(PATH="$pool_fixture/bin:$PATH" "$AIUP" -j 4 -o agy,claude,codex,mimo,kilo,goose --no-color 2>&1)" || pool_rc=$?
-if [[ $pool_rc -ne 0 ]]; then
-  printf 'Pool command failed (exit %s); output:\n%s\n' "$pool_rc" "$pool_text" >&2
-fi
+pool_text="$(PATH="$pool_fixture/bin:$PATH" "$AIUP" -j 4 -o agy,claude,codex,mimo,kilo,goose --no-color 2>/dev/null)" || pool_rc=$?
 pool_launches="$(printf '%s\n' "$pool_text" | grep -c '\[parallel\] ▶' || true)"
 pool_progress="$(printf '%s\n' "$pool_text" | grep -c '\[parallel\].*\[' || true)"
 pool_results="$(printf '%s' "$pool_text" | grep -c '\[parallel\] ✓' || true)"
 pool_summary_outcome="$(printf '%s' "$pool_text" | grep -c 'No change needed' || true)"
-# Read the whole stream instead of exiting grep early: with pipefail, an
-# early match plus SIGPIPE can fail this test on macOS even when matches exist.
-first_finish_line="$(printf '%s\n' "$pool_text" | awk 'index($0, "[parallel] ✓") && !seen { print NR; seen=1 }')"
-refill_line="$(printf '%s\n' "$pool_text" | awk 'index($0, "▶ kilo") && !seen { print NR; seen=1 }')"
+first_finish_line="$(printf '%s\n' "$pool_text" | grep -n -m1 '\[parallel\] ✓' | cut -d: -f1)"
+refill_line="$(printf '%s\n' "$pool_text" | grep -n -m1 '▶ kilo' | cut -d: -f1)"
 rm -rf "$pool_fixture"
 assert_eq "bounded worker pool exits successfully" "0" "$pool_rc"
 assert_eq "worker pool launches queued targets into freed slots" "6" "$pool_launches"
