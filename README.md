@@ -30,7 +30,7 @@ Or from a clone: `.\install.ps1` on Windows, `./install.sh` everywhere else.
 
 ```bash
 aiup                 # Update everything, then debloat caches
-aiup -c              # Dry run: show what would change, touch nothing
+aiup -c              # Target dry run: show what would change; AIup may self-update first
 aiup -l              # Inventory: what's installed, at which versions
 ```
 
@@ -43,9 +43,9 @@ aiup -l              # Inventory: what's installed, at which versions
 | Command | What it does |
 | :--- | :--- |
 | `aiup` | Update all CLI harnesses and desktop apps, then run housekeeping |
-| `aiup -c` | **Dry run.** Query every version source, change nothing |
+| `aiup -c` | **Target dry run.** Check version sources without changing targets; AIup may self-update first |
 | `aiup -C` | Housekeeping and cache debloat only |
-| `aiup -c -C` | Dry-run housekeeping — shows how much is reclaimable |
+| `aiup -c -C` | Target dry-run housekeeping — shows what is reclaimable; AIup may self-update first |
 | `aiup -j 4` | Run up to four independent CLI self-updaters concurrently; unsafe/shared targets remain serial |
 | `aiup --no-clean` | Update only, skip the debloat pass |
 | `aiup -l` | Version dashboard for everything detected |
@@ -87,13 +87,16 @@ collected before housekeeping begins. Lower the limit with `-j 2` on constrained
 hosts; higher worker counts do not necessarily make network/package operations
 faster.
 
-Normal update runs first check the official AIup channel and re-launch the
-installer-managed copy in `~/.local/bin` with the original arguments when either
-the version is newer or the script contents changed at the same version. This
-lets code-only releases reach existing installs on their next normal update
-run. `-l`, `-c`, and `-C` skip self-update to keep inventory and check modes
-non-mutating. If the startup check fails, AIup still runs your targets and
-reports its own failure in the summary.
+Every valid operational invocation of an installer-managed AIup first checks the
+official AIup channel and re-launches the copy in `~/.local/bin` with the original
+arguments when either the version is newer or the script contents changed at the
+same version. This preflight applies to update, check, inventory, and cleanup
+modes, so those modes can update AIup itself before doing their work. Help,
+version, argument-error, and missing-JSON-runtime exits do not perform updates.
+If the startup check fails, AIup continues with the requested operation; update,
+check, and cleanup summaries include the failure, while inventory reports the
+diagnostic on stderr and exits nonzero. Each code release should advance the
+patch version (for example, `1.3.3` → `1.3.4`).
 
 Parallel runs show an animated worker-pool indicator, completion bar, active
 worker timers, and each worker's latest output; completed slots are marked and
@@ -246,7 +249,7 @@ command. `--json` includes a `reason` for failed rows as well as skipped rows.
 
 ## 🛡️ Safety & Architecture
 
-- **Non-mutating dry run (`-c`)** — self-updater CLIs that lack a `--check` are explicitly skipped rather than run silently; git workspaces use read-only `ls-remote`; PyPI/npm/`winget`/DNF/APT/GitHub lookups never modify files.
+- **Target dry run (`-c`)** — self-updater CLIs that lack a `--check` are explicitly skipped rather than run silently; git workspaces use read-only `ls-remote`; PyPI/npm/`winget`/DNF/APT/GitHub lookups never modify target files. AIup's startup self-update may still update the installer-managed AIup executable.
 - **Cryptographic package verification** — OpenCode Desktop downloads verify SHA-512 against upstream `latest-linux.yml` / `latest.yml`, plus `rpm -K --nosignature` on RPM.
 - **No external JSON dependency** — uses `jq` when present and falls back to Python's standard library `json` module on every platform.
 - **Honest failure and timing** — drains piped output cleanly (no `SIGPIPE` aborts), checks real exit codes, records elapsed time after downloads and builds finish, and exits `1` when any step reports `FAILED`.

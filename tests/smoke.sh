@@ -209,7 +209,7 @@ mock_bin="$(mktemp -d)"
 cat >"$mock_bin/agy" <<'MOCK'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then echo 'agy 1.0'; exit 0; fi
-echo 'fixture diagnostic: updater refused'
+printf '%s\n' 'fixture diagnostic: updater refused __AIUP_SEP__ "quoted"'
 exit 23
 MOCK
 chmod +x "$mock_bin/agy"
@@ -222,7 +222,8 @@ parallel_fail_status="$(printf '%s' "$parallel_fail_json" | json_field 'results.
 parallel_fail_reason="$(printf '%s' "$parallel_fail_json" | json_field 'results.0.reason')"
 assert_eq "parallel worker preserves failure exit status" "1" "$parallel_fail_rc"
 assert_eq "parallel worker reports failed target" "FAILED" "$parallel_fail_status"
-assert_eq "failure reason includes updater diagnostic" "fixture diagnostic: updater refused" "$parallel_fail_reason"
+assert_eq "failure reason preserves updater diagnostic, delimiter, and quotes" \
+  'fixture diagnostic: updater refused __AIUP_SEP__ "quoted"' "$parallel_fail_reason"
 assert_eq "text-mode failed update exits non-zero" "1" "$parallel_text_rc"
 if printf '%s' "$parallel_fail_text" | grep -Fq 'Failed — why, and how to investigate' && printf '%s' "$parallel_fail_text" | grep -Fq 'fixture diagnostic: updater refused'; then
   echo "PASS: text failure report explains the updater diagnostic"
@@ -293,6 +294,97 @@ else
   ((FAIL++)) || true
   printf '%s\n' "$progress_out" >&2
 fi
+
+# 4h. JSON workers and reports must use the documented jq fallback when
+# Python is unavailable. Failing interpreter shims make the fixture independent
+# of the host Python installation; the jq wrapper proves the fallback ran.
+runtime_fixture="$(mktemp -d)"
+mkdir -p "$runtime_fixture/bin" "$runtime_fixture/home"
+for py in python python3 py; do
+  cat >"$runtime_fixture/bin/$py" <<'MOCK'
+#!/bin/sh
+exit 1
+MOCK
+  chmod +x "$runtime_fixture/bin/$py"
+done
+for tool in agy claude; do
+  version=1.0
+  [[ "$tool" == "claude" ]] && version=2.0
+  cat >"$runtime_fixture/bin/$tool" <<MOCK
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then echo '$version'; exit 0; fi
+echo 'already on the latest'
+MOCK
+  chmod +x "$runtime_fixture/bin/$tool"
+done
+real_jq="$(command -v jq 2>/dev/null || true)"
+if [[ -n "$real_jq" ]]; then
+  cat >"$runtime_fixture/bin/jq" <<'MOCK'
+#!/bin/sh
+printf '%s\n' "$*" >> "$AIUP_JQ_LOG"
+exec "$AIUP_REAL_JQ" "$@"
+MOCK
+  chmod +x "$runtime_fixture/bin/jq"
+  jq_only_rc=0
+  jq_only_json="$(HOME="$runtime_fixture/home" AIUP_REAL_JQ="$real_jq" AIUP_JQ_LOG="$runtime_fixture/jq.log" \
+    PATH="$runtime_fixture/bin:$PATH" "$AIUP" -j 2 -o agy,claude --no-clean --no-sudo --json 2>"$runtime_fixture/jq.stderr")" || jq_only_rc=$?
+  jq_only_total="$(printf '%s' "$jq_only_json" | json_field 'counts.total' 2>/dev/null || true)"
+  jq_only_status="$(printf '%s' "$jq_only_json" | json_field 'results.0.status' 2>/dev/null || true)"
+  assert_eq "jq-only parallel workers return valid JSON" "0" "$jq_only_rc"
+  assert_eq "jq-only parallel workers aggregate both targets" "2" "$jq_only_total"
+  assert_eq "jq-only parallel workers preserve target status" "UP TO DATE" "$jq_only_status"
+  jq_only_inventory_rc=0
+  jq_only_inventory="$(HOME="$runtime_fixture/home" AIUP_REAL_JQ="$real_jq" AIUP_JQ_LOG="$runtime_fixture/jq.log" \
+    PATH="$runtime_fixture/bin:$PATH" "$AIUP" -l --json 2>"$runtime_fixture/jq-inventory.stderr")" || jq_only_inventory_rc=$?
+  jq_only_shape="$(printf '%s' "$jq_only_inventory" | "$PY_BIN" -c 'import json, sys; d = json.load(sys.stdin); print(len(d["cli_harnesses"]), len(d["desktop_apps"]))' 2>/dev/null || true)"
+  assert_eq "jq-only inventory command succeeds" "0" "$jq_only_inventory_rc"
+  assert_eq "jq-only inventory preserves the schema" "13 11" "$jq_only_shape"
+  jq_only_agy="$(printf '%s' "$jq_only_inventory" | json_field 'cli_harnesses.agy' 2>/dev/null || true)"
+  assert_eq "jq-only inventory maps version fields correctly" "1.0" "$jq_only_agy"
+  jq_fallback_used=no
+  if [[ -s "$runtime_fixture/jq.log" ]] && grep -q 'results' "$runtime_fixture/jq.log"; then
+    jq_fallback_used=yes
+  fi
+  assert_eq "jq fallback is exercised by worker collection" "yes" "$jq_fallback_used"
+else
+  echo "SKIP: jq is not installed; jq fallback integration checks skipped"
+fi
+
+# Without either JSON runtime, text mode must not run workers and then fail to
+# collect their empty JSON files. JSON mode must fail before doing any updates.
+cat >"$runtime_fixture/bin/jq" <<'MOCK'
+#!/bin/sh
+exit 1
+MOCK
+chmod +x "$runtime_fixture/bin/jq"
+no_runtime_text_rc=0
+no_runtime_text="$(HOME="$runtime_fixture/home" PATH="$runtime_fixture/bin:$PATH" \
+  "$AIUP" -j 2 -o agy --no-clean --no-sudo --no-color 2>"$runtime_fixture/no-runtime-text.stderr")" || no_runtime_text_rc=$?
+assert_eq "text mode succeeds without Python or jq" "0" "$no_runtime_text_rc"
+if printf '%s' "$no_runtime_text" | grep -q 'running eligible CLI updaters sequentially' &&
+    ! printf '%s' "$no_runtime_text" | grep -q 'invalid JSON'; then
+  echo "PASS: text mode uses sequential fallback without invalid worker JSON"
+  ((PASS++)) || true
+else
+  echo "FAIL: text mode did not use a clean sequential fallback" >&2
+  FAILURES+=("sequential fallback without JSON runtime")
+  ((FAIL++)) || true
+  printf '%s\n' "$no_runtime_text" >&2
+fi
+no_runtime_json_rc=0
+no_runtime_json="$(HOME="$runtime_fixture/home" PATH="$runtime_fixture/bin:$PATH" \
+  "$AIUP" -o agy --no-clean --no-sudo --json 2>"$runtime_fixture/no-runtime-json.stderr")" || no_runtime_json_rc=$?
+assert_eq "JSON mode rejects a missing JSON runtime" "2" "$no_runtime_json_rc"
+assert_eq "JSON mode does not emit an empty or partial report" "" "$no_runtime_json"
+if grep -q 'requires Python 3 or jq' "$runtime_fixture/no-runtime-json.stderr"; then
+  echo "PASS: missing JSON runtime has an actionable diagnostic"
+  ((PASS++)) || true
+else
+  echo "FAIL: missing JSON runtime diagnostic was not preserved" >&2
+  FAILURES+=("missing JSON runtime diagnostic")
+  ((FAIL++)) || true
+fi
+rm -rf "$runtime_fixture"
 
 # 5. Inventory JSON is valid and contains expected schema keys
 inv_json="$("$AIUP" -l --json)"
@@ -471,6 +563,112 @@ else
   ((FAIL++)) || true
 fi
 rm -rf "$self_home"
+
+# 10b. Every operational mode performs the online self-update preflight before
+# doing its own work. Each mode gets a fresh installer-managed copy and a newer
+# online fixture; the child must not download a second time after re-launching.
+preflight_root="$(mktemp -d)"
+preflight_root="$(cd "$preflight_root" && pwd -P)"
+preflight_mock="$preflight_root/mock-bin"
+mkdir -p "$preflight_mock"
+preflight_current_version="$(sed -nE 's/^VERSION="([^"]+)"$/\1/p' "$AIUP")"
+preflight_next_version="$("$PY_BIN" -c 'import sys; parts = sys.argv[1].split("."); parts[-1] = str(int(parts[-1]) + 1); print(".".join(parts))' "$preflight_current_version")"
+awk -v new="$preflight_next_version" '{if ($0 ~ /^VERSION=/) print "VERSION=\"" new "\""; else print}' \
+  "$AIUP" >"$preflight_root/online-aiup"
+cat >"$preflight_mock/curl" <<'MOCK'
+#!/bin/sh
+printf 'curl\n' >> "$AIUP_PREFLIGHT_LOG"
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; out="${1:-}"; fi
+  shift
+done
+[ -n "$out" ] || exit 2
+cp "$AIUP_PREFLIGHT_FIXTURE" "$out"
+MOCK
+cat >"$preflight_mock/agy" <<'MOCK'
+#!/bin/sh
+printf 'agy\n' >> "$AIUP_PREFLIGHT_LOG"
+if [ "${1:-}" = "--version" ]; then echo '1.0'; exit 0; fi
+echo 'already on the latest'
+MOCK
+chmod +x "$preflight_mock/curl" "$preflight_mock/agy"
+for preflight_mode in check list clean; do
+  preflight_home="$preflight_root/$preflight_mode-home"
+  mkdir -p "$preflight_home/.local/bin"
+  cp "$AIUP" "$preflight_home/.local/bin/aiup"
+  chmod +x "$preflight_home/.local/bin/aiup"
+  case "$preflight_mode" in
+    check) preflight_args=(-c -o agy --no-sudo --json) ;;
+    list) preflight_args=(-l --no-sudo --json) ;;
+    clean) preflight_args=(-C -o clean-dumps --no-sudo --json) ;;
+  esac
+  preflight_log="$preflight_root/$preflight_mode.log"
+  : >"$preflight_log"
+  preflight_rc=0
+  HOME="$preflight_home" PATH="$preflight_mock:$PATH" \
+    AIUP_PREFLIGHT_FIXTURE="$preflight_root/online-aiup" AIUP_PREFLIGHT_LOG="$preflight_log" \
+    "$preflight_home/.local/bin/aiup" "${preflight_args[@]}" \
+    >"$preflight_root/$preflight_mode.out" 2>"$preflight_root/$preflight_mode.err" || preflight_rc=$?
+  preflight_curl_count="$(grep -c '^curl$' "$preflight_log" || true)"
+  preflight_installed_version="$(sed -nE 's/^VERSION="([^"]+)"$/\1/p' "$preflight_home/.local/bin/aiup")"
+  assert_eq "$preflight_mode preflight succeeds" "0" "$preflight_rc"
+  assert_eq "$preflight_mode preflight checks online once" "1" "$preflight_curl_count"
+  assert_eq "$preflight_mode preflight installs the newest version" "$preflight_next_version" "$preflight_installed_version"
+  if [[ "$preflight_mode" != "clean" ]]; then
+    preflight_order="$(awk '
+      /^curl$/ && !curl_seen { curl_seen = NR }
+      /^agy$/ && !agy_seen { agy_seen = NR }
+      END { print (curl_seen && agy_seen && curl_seen < agy_seen) ? "yes" : "no" }
+    ' "$preflight_log")"
+    assert_eq "$preflight_mode preflight precedes target inspection" "yes" "$preflight_order"
+  fi
+done
+
+# Self-update must also work without Python; JSON output retains its own runtime
+# requirement, while this text-mode update uses the portable version comparator.
+for py in python python3 py; do
+  cat >"$preflight_mock/$py" <<'MOCK'
+#!/bin/sh
+exit 1
+MOCK
+  chmod +x "$preflight_mock/$py"
+done
+no_python_home="$preflight_root/no-python-home"
+mkdir -p "$no_python_home/.local/bin"
+cp "$AIUP" "$no_python_home/.local/bin/aiup"
+chmod +x "$no_python_home/.local/bin/aiup"
+: >"$preflight_root/no-python.log"
+no_python_rc=0
+HOME="$no_python_home" PATH="$preflight_mock:$PATH" \
+  AIUP_PREFLIGHT_FIXTURE="$preflight_root/online-aiup" AIUP_PREFLIGHT_LOG="$preflight_root/no-python.log" \
+  "$no_python_home/.local/bin/aiup" --self-update --no-color \
+  >"$preflight_root/no-python.out" 2>"$preflight_root/no-python.err" || no_python_rc=$?
+no_python_installed_version="$(sed -nE 's/^VERSION="([^"]+)"$/\1/p' "$no_python_home/.local/bin/aiup")"
+assert_eq "self-update succeeds without Python" "0" "$no_python_rc"
+assert_eq "self-update without Python installs the newest version" "$preflight_next_version" "$no_python_installed_version"
+
+# Inventory must retain valid JSON and return failure when its preflight fails.
+preflight_fail_mock="$preflight_root/fail-mock"
+preflight_fail_home="$preflight_root/fail-home"
+mkdir -p "$preflight_fail_mock" "$preflight_fail_home/.local/bin"
+cp "$AIUP" "$preflight_fail_home/.local/bin/aiup"
+chmod +x "$preflight_fail_home/.local/bin/aiup"
+cat >"$preflight_fail_mock/curl" <<'MOCK'
+#!/bin/sh
+exit 22
+MOCK
+chmod +x "$preflight_fail_mock/curl"
+preflight_fail_rc=0
+HOME="$preflight_fail_home" PATH="$preflight_fail_mock:$PATH" \
+  "$preflight_fail_home/.local/bin/aiup" -l --json \
+  >"$preflight_root/fail.out" 2>"$preflight_root/fail.err" || preflight_fail_rc=$?
+preflight_fail_version="$(json_field 'version' <"$preflight_root/fail.out" 2>/dev/null || true)"
+preflight_fail_diagnostic="$(grep -c 'self-update failed: Self-update failed' "$preflight_root/fail.err" || true)"
+assert_eq "inventory returns nonzero after preflight failure" "1" "$preflight_fail_rc"
+assert_eq "inventory preserves JSON after preflight failure" "$preflight_current_version" "$preflight_fail_version"
+assert_eq "inventory exposes the preflight diagnostic" "1" "$preflight_fail_diagnostic"
+rm -rf "$preflight_root"
 
 # 11. Sandbox idempotency check for install.sh (Bash + Zsh + Windows shims when on Windows)
 tmp_home="$(mktemp -d)"
