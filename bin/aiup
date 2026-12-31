@@ -2581,9 +2581,14 @@ parallel_launch_target() {
 }
 
 parallel_show_progress() {
-  local slot target elapsed latest line="" fill i bar="" frame
+  local slot target elapsed latest line="" fill i bar="" frame cyan reset
   local -a spinner=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
   [[ "$OUTPUT_FORMAT" == "json" ]] && return 0
+  # Color variables use printf's \033 notation elsewhere in aiup. Render only
+  # those known codes here; updater output remains %s data, so backslashes in
+  # paths or diagnostics are never interpreted as printf escapes.
+  cyan="$(printf '%b' "${CYAN:-}")"
+  reset="$(printf '%b' "${RESET:-}")"
   frame=$((SECONDS % ${#spinner[@]}))
   fill=$((PARALLEL_DONE * 16 / PARALLEL_TOTAL))
   for ((i=0; i<16; i++)); do
@@ -2594,7 +2599,7 @@ parallel_show_progress() {
     target="${PARALLEL_SLOT_TARGETS[$slot]}"
     elapsed=$((SECONDS - PARALLEL_SLOT_STARTED[$slot]))
     latest="$(tail -n 1 "$PARALLEL_TMP/$target.progress" 2>/dev/null | tr '\r\n' '  ' | cut -c1-70)"
-    line+="${line:+  │  }${CYAN}${target}${RESET} ${elapsed}s${latest:+ · ${latest}}"
+    line+="${line:+  │  }${cyan}${target}${reset} ${elapsed}s${latest:+ · ${latest}}"
   done
   printf '  [parallel] %s %s/%s [%b]  %s\n' "${spinner[$frame]}" "$PARALLEL_DONE" "$PARALLEL_TOTAL" "$bar" "$line"
 }

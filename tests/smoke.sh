@@ -259,6 +259,41 @@ rm -rf "$engine_path_fixture"
 assert_eq "native Windows engine path is normalized before worker launch" \
   "$engine_path_expected" "$engine_path_out"
 
+# 4g. Colored worker progress must render ANSI codes, not leak their literal
+# backslash notation into the terminal output.
+progress_fixture="$(mktemp -d)"
+printf 'updating\n' >"$progress_fixture/agy.progress"
+progress_out="$(
+  PROGRESS_FIXTURE="$progress_fixture" AIUP_PATH="$AIUP" bash -c '
+    set -uo pipefail
+    OUTPUT_FORMAT=text
+    CYAN="\\033[1;36m"
+    RESET="\\033[0m"
+    GREEN="\\033[1;32m"
+    DIM="\\033[2m"
+    JOBS=1
+    PARALLEL_TOTAL=1
+    PARALLEL_DONE=0
+    PARALLEL_SLOT_PIDS=(123)
+    PARALLEL_SLOT_TARGETS=(agy)
+    PARALLEL_SLOT_STARTED=(0)
+    PARALLEL_TMP="$PROGRESS_FIXTURE"
+    SECONDS=1
+    eval "$(sed -n "/^parallel_show_progress()/,/^}/p" "$AIUP_PATH")"
+    parallel_show_progress
+  '
+)" || progress_out=""
+rm -rf "$progress_fixture"
+if [[ "$progress_out" != *\\033* && "$progress_out" == *$'\033[1;36m'* ]]; then
+  echo "PASS: colored worker progress renders ANSI without leaking escape text"
+  ((PASS++)) || true
+else
+  echo "FAIL: colored worker progress leaked literal escape text" >&2
+  FAILURES+=("colored parallel progress ANSI rendering")
+  ((FAIL++)) || true
+  printf '%s\n' "$progress_out" >&2
+fi
+
 # 5. Inventory JSON is valid and contains expected schema keys
 inv_json="$("$AIUP" -l --json)"
 printf '%s' "$inv_json" | "$PY_BIN" -c '
