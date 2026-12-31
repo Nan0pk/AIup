@@ -168,7 +168,10 @@ MOCK
   chmod +x "$pool_fixture/bin/$tool"
 done
 pool_rc=0
-pool_text="$(PATH="$pool_fixture/bin:$PATH" "$AIUP" -j 4 -o agy,claude,codex,mimo,kilo,goose --no-color 2>/dev/null)" || pool_rc=$?
+pool_text="$(PATH="$pool_fixture/bin:$PATH" "$AIUP" -j 4 -o agy,claude,codex,mimo,kilo,goose --no-color 2>&1)" || pool_rc=$?
+if [[ $pool_rc -ne 0 ]]; then
+  printf 'Pool command failed (exit %s); output:\n%s\n' "$pool_rc" "$pool_text" >&2
+fi
 pool_launches="$(printf '%s\n' "$pool_text" | grep -c '\[parallel\] ▶' || true)"
 pool_progress="$(printf '%s\n' "$pool_text" | grep -c '\[parallel\].*\[' || true)"
 pool_results="$(printf '%s' "$pool_text" | grep -c '\[parallel\] ✓' || true)"
