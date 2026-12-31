@@ -234,6 +234,31 @@ else
   ((FAIL++)) || true
 fi
 
+# 4f. PowerShell can invoke Git Bash with a native Windows engine path. The
+# worker and self-update paths must both be derived after normalizing it.
+engine_path_fixture="$(mktemp -d)"
+mkdir -p "$engine_path_fixture/bin"
+engine_path_expected="$(cd "$engine_path_fixture/bin" && pwd -P)/aiup"
+engine_path_out="$(
+  ENGINE_FIXTURE="$engine_path_fixture" AIUP_PATH="$AIUP" bash -c '
+    set -uo pipefail
+    IS_WINDOWS=1
+    cygpath() {
+      if [[ "$1" == "-u" && "$2" == "C:\\Users\\TTT\\.local\\bin\\aiup" ]]; then
+        printf "%s\\n" "$ENGINE_FIXTURE/bin/aiup"
+      else
+        printf "%s\\n" "$2"
+      fi
+    }
+    eval "$(sed -n "/^to_posix_path()/,/^}/p" "$AIUP_PATH")"
+    eval "$(sed -n "/^resolve_engine_path()/,/^}/p" "$AIUP_PATH")"
+    resolve_engine_path "C:\\Users\\TTT\\.local\\bin\\aiup"
+  '
+)" || engine_path_out=""
+rm -rf "$engine_path_fixture"
+assert_eq "native Windows engine path is normalized before worker launch" \
+  "$engine_path_expected" "$engine_path_out"
+
 # 5. Inventory JSON is valid and contains expected schema keys
 inv_json="$("$AIUP" -l --json)"
 printf '%s' "$inv_json" | "$PY_BIN" -c '
