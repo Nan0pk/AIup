@@ -1,0 +1,273 @@
+/// Hermes Agent, the one target whose updater is not self-describing.
+/// `hermes update` behaves differently depending on how Hermes was
+/// installed. Ported from the `hermes_*` helpers in `bin/aiup`.
+namespace aiup
+
+/// Who owns this host's Hermes install.
+@derive(Copy, Eq, Show)
+pub enum HermesInstallKind {
+    /// The Microsoft Store package (NousResearchInc.HermesAgent*).
+    Store,
+    /// The sideloaded App Installer / MSIX package.
+    Msix,
+    /// A git checkout with a `hermes-agent` tree.
+    Source,
+    /// None of the above, but a launcher exists on PATH.
+    Unknown,
+}
+
+/// State carried between the stop-holders and resume steps of one run.
+/// The Bash original keeps this in globals; the port threads it explicitly.
+@derive(Copy)
+pub struct HermesRunState {
+    pub stopped_gateway: bool,
+    pub stopped_desktop: bool,
+}
+
+pub fn HermesRunState.new() -> HermesRunState {
+    HermesRunState { stopped_gateway: false, stopped_desktop: false }
+}
+
+/// The Hermes home: $HERMES_HOME, else %LOCALAPPDATA%/hermes on Windows,
+/// else ~/.hermes.
+pub fn hermes_home_dir() -> str needs { std.sys.Env } {
+    let custom = env_or("HERMES_HOME", "")
+    if !custom.is_empty() {
+        return custom
+    }
+    if std.os.target() is .Windows {
+        let local = env_or("LOCALAPPDATA", join_path(env_or("HOME", "C:\\Users"), "AppData\\Local"))
+        return join_path(local, "hermes")
+    }
+    join_path(env_or("HOME", ""), ".hermes")
+}
+
+/// The git checkout a source install lives in, if there is one.
+pub fn hermes_checkout_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = hermes_home_dir()
+    let user_home = env_or("HOME", "")
+    for cand in [join_path(home, "hermes-agent"), join_path(user_home, "hermes-agent")] {
+        if is_dir(join_path(cand, ".git")) {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+/// `"<package name>|<version>"` of a Windows Hermes/Store package, if any.
+pub fn hermes_package() -> Option<str> needs { std.sys.Process } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    // Anchored on the package name (not the PublisherId) so an upgrade that
+    // changes the hash still matches.
+    let script = "Get-AppxPackage | Where-Object { $$_.Name -match '^NOUSRESEARCH(INC)?\\.HERMES(AGENT|BUNDLED)?(_|$)' } | Select-Object -First 1 | ForEach-Object { $$_.Name + '|' + $$_.Version }"
+    match probe("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]) {
+        .None => .None,
+        .Some(out) => {
+            let line = first_line(out.stdout).trim()
+            if line.is_empty() { .None } else { .Some(line) }
+        },
+    }
+}
+
+/// "store | msix | source | unknown" — who owns this host's Hermes install.
+pub fn hermes_install_kind() -> Option<HermesInstallKind> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match hermes_package() {
+        .Some(pkg) => {
+            let name = std.text.ascii_lower_str(pkg_field(pkg, 0))
+            if name.contains("hermesagent") {
+                .Some(HermesInstallKind.Store)
+            } else {
+                .Some(HermesInstallKind.Msix)
+            }
+        },
+        .None => {
+            if hermes_checkout_dir().is_some() {
+                .Some(HermesInstallKind.Source)
+            } else if std.sys.which("hermes", std.sys.WhichMode.AllowScripts).is_some() {
+                .Some(HermesInstallKind.Unknown)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// The part of `"<name>|<version>"` at `at` (0 = name, 1 = version).
+pub fn pkg_field(pkg: str, at: u64) -> str {
+    let parts = std.text.split(pkg, "|")
+    if parts.len() > at { parts[at].clone() } else { "" }
+}
+
+/// The package version of a Store/MSIX Hermes, if any.
+pub fn hermes_package_version() -> Option<str> needs { std.sys.Process } {
+    match hermes_package() {
+        .Some(pkg) => {
+            let v = pkg_field(pkg, 1)
+            if v.is_empty() { .None } else { .Some(v) }
+        },
+        .None => .None,
+    }
+}
+
+/// Who updates a non-source Hermes install, in words (used for SKIPPED reasons).
+pub fn hermes_update_owner_note(kind: HermesInstallKind) -> str {
+    match kind {
+        HermesInstallKind.Store => "this Hermes came from the Microsoft Store and only the Store can replace its package files; 'hermes update' refuses (exit 2) by design",
+        HermesInstallKind.Msix => "this Hermes is the sideloaded MSIX app (.appinstaller) and only Windows App Installer can replace its package files; 'hermes update' refuses (exit 2) by design",
+        _ => "this Hermes has no source checkout under its Hermes home, so 'hermes update' has no git tree to move",
+    }
+}
+
+/// What the user should do instead of an update, in words.
+pub fn hermes_update_owner_action(kind: HermesInstallKind) -> str {
+    match kind {
+        HermesInstallKind.Store => "Open Hermes Desktop > Settings > About > check for updates, or update it from the Microsoft Store",
+        HermesInstallKind.Msix => "Apply the update from Hermes Desktop (Settings > About) or from Windows App Installer",
+        _ => "Install the source version with install.ps1 if you want aiup to update it",
+    }
+}
+
+/// The label for the kind, matching the Bash `store|msix|source|unknown` strings.
+pub fn hermes_kind_label(kind: HermesInstallKind) -> str {
+    match kind {
+        HermesInstallKind.Store => "store",
+        HermesInstallKind.Msix => "msix",
+        HermesInstallKind.Source => "source",
+        HermesInstallKind.Unknown => "unknown",
+    }
+}
+
+/// The update flags this Hermes build advertises (`--yes` always;
+/// `--no-gateway-restart` only when the help text mentions it). Older
+/// checkouts reject the optional flag with exit 2, so skew degrades to a
+/// plain update instead of a failed one.
+pub fn hermes_update_flags(bin: str) -> str needs { std.sys.Process } {
+    let help = match probe(bin, ["update", "--help"]) {
+        .Some(out) => out.stdout.clone(),
+        .None => "",
+    }
+    if help.contains("--no-gateway-restart") {
+        "--yes --no-gateway-restart"
+    } else {
+        "--yes"
+    }
+}
+
+/// Whether argparse rejected our flags (as opposed to Hermes refusing to
+/// update). Both exit 2, so the message is the only thing that separates them.
+pub fn hermes_is_argparse_error(output: str) -> bool {
+    let lowered = std.text.ascii_lower_str(output)
+    for needle in ["unrecognized arguments", "invalid choice", "no such option", "error: argument"] {
+        if lowered.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Windows: stop the processes whose image lives inside the Hermes home, so
+/// the venv files are not locked during the update. Returns what was stopped.
+/// The Desktop shell and the gateway are recorded for `hermes_resume_after_update`.
+pub fn hermes_stop_windows_holders(mut state: HermesRunState) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !(std.os.target() is .Windows) {
+        return 0
+    }
+    if std.sys.which("powershell.exe", std.sys.WhichMode.AllowScripts).is_none() {
+        return 0
+    }
+    let root = path_norm(hermes_home_dir())
+    // [char]31 (unit separator) delimits the fields: a Windows path can
+    // contain almost anything except that control character.
+    let script = "Get-Process -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Path.Replace('\\','/').ToLower().StartsWith('$root') } | ForEach-Object { $$_.ProcessName + [char]31 + $$_.Id + [char]31 + $$_.Path + [char]31 + ((Get-CimInstance Win32_Process -Filter (\"ProcessId=\" + $$_.Id) -ErrorAction SilentlyContinue).CommandLine) }"
+    let out = match probe("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]) {
+        .Some(o) => o,
+        .None => return 0,
+    }
+    let stopped: u64 = 0
+    for line in out.stdout.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let fields = std.text.split(line, "\u{1f}")
+        if fields.len() < 4 {
+            continue
+        }
+        let name = std.text.ascii_lower_str(fields[0].clone())
+        let pid = fields[1].clone().trim()
+        if !all_digits(pid) {
+            continue
+        }
+        let exe = path_norm(fields[2].clone())
+        let cmd = std.text.ascii_lower_str(fields[3].clone())
+        // Belt and braces: PowerShell already filtered on this, but the
+        // executable path is the only thing that makes a process ours.
+        if !(exe == root || exe.starts_with("$root/")) {
+            continue
+        }
+        if cmd.contains("gateway run") {
+            state.stopped_gateway = true
+        }
+        if exe.contains("desktop") || exe.contains("win-unpacked") {
+            state.stopped_desktop = true
+        }
+        let stop_script = "Stop-Process -Id ([int]'$pid') -Force -ErrorAction Stop"
+        match probe("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", stop_script]) {
+            .Some(_) => stopped += 1,
+            .None => (),
+        }
+    }
+    stopped
+}
+
+/// Bring back only what the update stopped. The gateway is restarted and
+/// verified; the Desktop shell is reported for the user to reopen.
+pub fn hermes_resume_after_update(state: HermesRunState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if state.stopped_gateway {
+        match std.sys.which("hermes", std.sys.WhichMode.AllowScripts) {
+            .None => (),
+            .Some(hb) => {
+                match probe(hb, ["gateway", "restart"]) {
+                    .None => (),
+                    .Some(_) => {
+                        match probe(hb, ["gateway", "status"]) {
+                            .Some(out) => {
+                                let lowered = std.text.ascii_lower_str(out.stdout)
+                                if lowered.contains("is running") || lowered.contains("running (") {
+                                    eprintln("Hermes gateway is running again")
+                                } else {
+                                    eprintln("Gateway did not come back on its own; run 'hermes gateway restart'")
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if state.stopped_desktop {
+        eprintln("Reopen Hermes Desktop to pick up the updated build")
+    }
+}
+
+/// Prints one progress line to stderr. The port has no card/box rendering;
+/// this is the whole of the progress UI.
+pub fn eprintln(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+/// Whether every byte of `s` is an ASCII digit.
+pub fn all_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 {
+        return false
+    }
+    for i in 0..b.len {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            return false
+        }
+    }
+    true
+}

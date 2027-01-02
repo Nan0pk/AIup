@@ -1,0 +1,133 @@
+/// The Hermes update engine, ported from the hermes block of `bin/aiup`
+/// `SECTION 1`. `hermes update` is only valid for source installs; Store and
+/// App Installer packages own their files, so those are SKIPPED rows that
+/// name the real owner, never failures.
+namespace aiup
+
+/// Runs the Hermes target: package installs get a skip with the owner named,
+/// source checkouts get a real `hermes update [--check]`, and anything else is
+/// probed rather than skipped outright.
+pub fn run_hermes(cfg: Config, target: Target) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let id = target.id.clone()
+    let scope = scope_of(target)
+    let bin = match std.sys.which("hermes", std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p,
+        .None => {
+            let dur = duration_text(timer)
+            return Result.with_reason(
+                Result.new(id.clone(), scope.clone(), Status.Skipped, "hermes not on PATH", move dur),
+                "the hermes launcher is not on PATH, so its updater cannot be driven")
+        },
+    }
+    match hermes_install_kind() {
+        .Some(HermesInstallKind.Store) => return package_skip(id, scope, HermesInstallKind.Store, timer),
+        .Some(HermesInstallKind.Msix) => return package_skip(id, scope, HermesInstallKind.Msix, timer),
+        _ => (),
+    }
+    // Source or unrecognized install shape. Windows locks a running program's
+    // files; close the holders first and put the gateway back afterwards on
+    // every path, updated or not.
+    let state = HermesRunState.new()
+    if cfg.mode != Mode.Check && (std.os.target() is .Windows) {
+        let stopped = hermes_stop_windows_holders(mut state)
+        eprintln_if(cfg, "Stopped $stopped Hermes process(es) holding the venv")
+    }
+    let result = if cfg.mode == Mode.Check {
+        check_hermes(cfg, id, scope, bin, timer)
+    } else {
+        update_hermes(cfg, id, scope, bin, timer)
+    }
+    hermes_resume_after_update(state)
+    result
+}
+
+/// The SKIPPED row for a package-owned Hermes install.
+priv fn package_skip(id: str, scope: str, kind: HermesInstallKind, timer: std.time.Timer) -> Result needs { std.sys.Process, std.sys.Clock } {
+    let pkg_v = hermes_package_version()
+    let label = match kind {
+        HermesInstallKind.Store => "store",
+        HermesInstallKind.Msix => "MSIX",
+        _ => "package",
+    }
+    let shown = match pkg_v {
+        .Some(v) => "v$v",
+        .None => "package",
+    }
+    let dur = duration_text(timer)
+    Result.with_reason(
+        Result.new(id.clone(), scope.clone(), Status.Skipped, "$shown ($label-managed)", move dur),
+        hermes_update_owner_note(kind))
+}
+
+/// The dry-run path: `hermes update --check`, never a mutation.
+priv fn check_hermes(cfg: Config, id: str, scope: str, bin: str, timer: std.time.Timer) -> Result needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let out = probe(bin, ["update", "--check"])
+    let dur = duration_text(timer)
+    match out {
+        .None => Result.new(id.clone(), scope.clone(), Status.Failed, "hermes update --check failed to start", move dur),
+        .Some(o) => {
+            let rc = exit_code(o.status)
+            let combined = o.stdout.clone()
+            if rc != 0 {
+                let reason = last_meaningful_line(o.stderr.clone())
+                Result.with_reason(
+                    Result.new(id.clone(), scope.clone(), Status.Failed, "Exit $rc", move dur),
+                    if reason.is_empty() { "hermes update --check exited $rc" } else { reason })
+            } else if contains_ci(combined, "Update available") || contains_ci(combined, "behind") {
+                Result.new(id.clone(), scope.clone(), Status.Available, "Update available on origin", move dur)
+            } else {
+                Result.new(id.clone(), scope.clone(), Status.UpToDate, "Up to date", move dur)
+            }
+        },
+    }
+}
+
+/// The real update path: `hermes update <advertised flags>`, with the one
+/// supported retry when an older Hermes rejects a flag we offered.
+priv fn update_hermes(cfg: Config, id: str, scope: str, bin: str, timer: std.time.Timer) -> Result needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let flags = hermes_update_flags(bin)
+    let args = Vec.new<str>()
+    args.push("update")
+    for flag in std.text.split_whitespace(flags) {
+        args.push(flag.clone())
+    }
+    let out = probe_unbounded(bin, args)
+    let out = match out {
+        .Some(o) => o,
+        .None => {
+            let dur = duration_text(timer)
+            return Result.new(id.clone(), scope.clone(), Status.Failed, "hermes update failed to start", move dur)
+        },
+    }
+    // A stale aiup against a stale hermes: drop the optional flag and retry.
+    let out = if exit_code(out.status) == 2 && hermes_is_argparse_error("${out.stdout}\n${out.stderr}") {
+        eprintln_if(cfg, "This Hermes build does not accept one of those flags; retrying with --yes only...")
+        match probe_unbounded(bin, ["update".clone(), "--yes".clone()]) {
+            .Some(o) => o,
+            .None => return Result.new(id.clone(), scope.clone(), Status.Failed, "hermes update retry failed to start", duration_text(timer)),
+        }
+    } else {
+        out
+    }
+    let dur = duration_text(timer)
+    let rc = exit_code(out.status)
+    let combined = std.text.ascii_lower_str("${out.stdout}\n${out.stderr}")
+    if rc == 2 {
+        let reason = last_meaningful_line(out.stderr.clone())
+        Result.with_reason(
+            Result.new(id.clone(), scope.clone(), Status.Skipped, "Update from the app that installed it", move dur),
+            if reason.is_empty() { "hermes update exited 2: this install is not a source checkout" } else { reason })
+    } else if rc != 0 {
+        let reason = last_meaningful_line(out.stderr.clone())
+        Result.with_reason(
+            Result.new(id.clone(), scope.clone(), Status.Failed, "Exit $rc", move dur),
+            if reason.is_empty() { "hermes update exited $rc" } else { reason })
+    } else if contains_ci(combined, "already up to date") {
+        Result.new(id.clone(), scope.clone(), Status.UpToDate, "Already up to date", move dur)
+    } else if contains_ci(combined, "Updated") || contains_ci(combined, "Successfully") || contains_ci(combined, "Pulled") || contains_ci(combined, "Installed") || contains_ci(combined, "Update complete") {
+        Result.new(id.clone(), scope.clone(), Status.Updated, "Dependencies & git synced", move dur)
+    } else {
+        Result.new(id.clone(), scope.clone(), Status.UpToDate, "Verified (exit 0)", move dur)
+    }
+}

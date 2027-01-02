@@ -1,0 +1,278 @@
+/// The package-manager engines for the aggregate CLI targets (uv tools,
+/// pip AI packages, npm globals, ollama, LM Studio), the cleanup tasks, and
+/// the local git-checkout desktop apps. Ported from `bin/aiup`.
+namespace aiup
+
+// ---------------------------------------------------------------------------
+// uv tools
+// ---------------------------------------------------------------------------
+
+pub fn run_uv_tools(cfg: Config, target: Target) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let id = target.id.clone()
+    let scope = scope_of(target)
+    let uv = match std.sys.which("uv", std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p,
+        .None => {
+            let dur = duration_text(timer)
+            return Result.with_reason(
+                Result.new(move id, move scope, Status.Skipped, "uv not installed", move dur),
+                "the uv binary is not on PATH, so its tools cannot be inventoried or upgraded")
+        },
+    }
+    if cfg.mode == Mode.Check {
+        eprintln_if(cfg, "Checking PyPI versions for installed uv tools...")
+        let listing = match probe(uv, ["tool", "list"]) {
+            .Some(o) => o.stdout.clone(),
+            .None => "",
+        }
+        let checked = 0u64
+        let upgradable = 0u64
+        for line in listing.lines() {
+            let words = std.text.split_whitespace(line)
+            if words.len() < 2 {
+                continue
+            }
+            let name = words[0].clone()
+            if name.starts_with("-") {
+                continue
+            }
+            let ver = strip_v(words[1].clone())
+            if !looks_like_dotted_version(ver) {
+                continue
+            }
+            checked += 1
+            match pypi_latest_version(name.clone()) {
+                .Some(latest) => {
+                    if is_version_gt(latest, ver) {
+                        upgradable += 1
+                        eprintln_if(cfg, "Update available: $name ($ver → $latest)")
+                    }
+                },
+                .None => (),
+            }
+        }
+        let dur = duration_text(timer)
+        if upgradable > 0 {
+            return Result.new(move id, move scope, Status.Available, "$upgradable upgradable", move dur)
+        }
+        return Result.new(move id, move scope, Status.UpToDate, "$checked tools current", move dur)
+    }
+    eprintln_if(cfg, "Upgrading installed uv tools (uv tool upgrade --all)...")
+    let out = match probe_unbounded(uv, ["tool", "upgrade", "--all"]) {
+        .Some(o) => o,
+        .None => {
+            let dur = duration_text(timer)
+            return Result.new(move id, move scope, Status.Failed, "uv tool upgrade failed to start", move dur)
+        },
+    }
+    let dur = duration_text(timer)
+    let rc = exit_code(out.status)
+    let combined = std.text.ascii_lower_str("${out.stdout}\n${out.stderr}")
+    if rc != 0 {
+        Result.new(move id, move scope, Status.Failed, "Exit $rc", move dur)
+    } else if combined.contains("nothing to upgrade") {
+        Result.new(move id, move scope, Status.UpToDate, "Tools current", move dur)
+    } else if
+        combined.contains("updated") || combined.contains("upgraded") || combined.contains("installed") {
+        Result.new(move id, move scope, Status.Updated, "Upgraded tools", move dur)
+    } else {
+        Result.new(move id, move scope, Status.UpToDate, "Verified", move dur)
+    }
+}
+
+priv fn looks_like_dotted_version(s: str) -> bool {
+    find_version(s).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// pip AI packages
+// ---------------------------------------------------------------------------
+
+priv struct PipPkg {
+    name: str,
+    version: str,
+}
+
+pub fn run_pip_ai(cfg: Config, target: Target) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let id = target.id.clone()
+    let scope = scope_of(target)
+    let python = match python_pip() {
+        .Some(p) => p,
+        .None => {
+            let dur = duration_text(timer)
+            return Result.with_reason(
+                Result.new(move id, move scope, Status.Skipped, "no Python 3 found", move dur),
+                "no python3 with importlib.metadata was found, so the tracked pip AI packages cannot be inventoried")
+        },
+    }
+    let installed = pip_ai_installed(python)
+    if installed.len() == 0 {
+        let dur = duration_text(timer)
+        return Result.with_reason(
+            Result.new(move id, move scope, Status.Skipped, "pip install any of them into this Python to track it", move dur),
+            "none of the tracked AI packages (graphifyy, aider-chat, open-webui, litellm, ...) are present in this Python")
+    }
+    let installed_count = installed.len()
+    let upgradable = Vec.new<str>()
+    for pkg in installed {
+        match pypi_latest_version(pkg.name.clone()) {
+            .Some(latest) => {
+                if is_version_gt(latest, pkg.version) {
+                    upgradable.push(pkg.name.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    if cfg.mode == Mode.Check {
+        let dur = duration_text(timer)
+        if upgradable.len() > 0 {
+            return Result.new(move id, move scope, Status.Available, "${upgradable.len()} upgradable", move dur)
+        }
+        return Result.new(move id, move scope, Status.UpToDate, "$installed_count current", move dur)
+    }
+    if upgradable.len() == 0 {
+        let dur = duration_text(timer)
+        return Result.new(move id, move scope, Status.UpToDate, "$installed_count current", move dur)
+    }
+    eprintln_if(cfg, "Upgrading ${upgradable.len()} pip AI package(s)...")
+    let args = Vec.new<str>()
+    args.push("-m")
+    args.push("pip")
+    args.push("install")
+    args.push("--upgrade")
+    for pkg in upgradable {
+        args.push(pkg.clone())
+    }
+    let out = match probe_unbounded(python, args) {
+        .Some(o) => o,
+        .None => {
+            let dur = duration_text(timer)
+            return Result.new(move id, move scope, Status.Failed, "pip failed to start", move dur)
+        },
+    }
+    let dur = duration_text(timer)
+    let rc = exit_code(out.status)
+    let upgraded = upgradable_len(upgradable)
+    if rc == 0 {
+        Result.new(move id, move scope, Status.Updated, "$upgraded upgraded", move dur)
+    } else {
+        Result.new(move id, move scope, Status.Failed, "Exit $rc", move dur)
+    }
+}
+
+priv fn upgradable_len(v: Vec<str>) -> u64 {
+    v.len()
+}
+
+priv fn pip_ai_installed(python: str) -> Vec<PipPkg> needs { std.sys.Process } {
+    let script = "import importlib.metadata as m, sys\nfor pkg in sys.argv[1:]:\n    try: print(f'{pkg} {m.version(pkg)}')\n    except m.PackageNotFoundError: pass"
+    let args = Vec.new<str>()
+    args.push("-c")
+    args.push(script)
+    for pkg in TRACKED_PIP_PKGS {
+        args.push(pkg.clone())
+    }
+    let out = match probe(python, args) {
+        .Some(o) => o,
+        .None => return Vec.new<PipPkg>(),
+    }
+    let pkgs = Vec.new<PipPkg>()
+    for line in out.stdout.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() >= 2 {
+            pkgs.push(PipPkg { name: words[0].clone(), version: words[1].clone() })
+        }
+    }
+    pkgs
+}
+
+// ---------------------------------------------------------------------------
+// npm globals
+// ---------------------------------------------------------------------------
+
+pub fn run_npm_globals(cfg: Config, target: Target) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let id = target.id.clone()
+    let scope = scope_of(target)
+    let npm = match std.sys.which("npm", std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p,
+        .None => {
+            let dur = duration_text(timer)
+            return Result.with_reason(
+                Result.new(move id, move scope, Status.Skipped, "npm not installed", move dur),
+                "npm is not on PATH, so the tracked global packages cannot be inventoried")
+        },
+    }
+    let root = match probe(npm, ["root", "-g"]) {
+        .Some(out) => out.stdout.trim(),
+        .None => "",
+    }
+    if root.is_empty() {
+        let dur = duration_text(timer)
+        return Result.new(move id, move scope, Status.Skipped, "npm root -g empty", move dur)
+    }
+    let installed = Vec.new<str>()
+    let upgradable = Vec.new<str>()
+    for pkg in TRACKED_NPM_PKGS {
+        let install_path = join_path(root, pkg)
+        match lstat_kind(install_path) {
+            .Some(std.sys.FileKind.Symlink) => {
+                eprintln_if(cfg, "Skipping symlinked local checkout: $pkg")
+                continue
+            },
+            _ => (),
+        }
+        let curr = match read_pkg_version(join_path(install_path, "package.json")) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        installed.push(pkg.clone())
+        let latest = match probe(npm, ["view", pkg.clone(), "version"]) {
+            .Some(out) => out.stdout.trim(),
+            .None => "",
+        }
+        if !latest.is_empty() && is_version_gt(latest, curr) {
+            eprintln_if(cfg, "Newer version available: $pkg ($curr → $latest)")
+            upgradable.push(pkg.clone())
+        }
+    }
+    if installed.len() == 0 {
+        let dur = duration_text(timer)
+        return Result.with_reason(
+            Result.new(move id, move scope, Status.Skipped, "none of the tracked packages is installed", move dur),
+            "none of the tracked npm globals (${std.text.join(TRACKED_NPM_PKGS, ", ")}) are installed in this npm's global root")
+    }
+    if cfg.mode == Mode.Check {
+        let dur = duration_text(timer)
+        if upgradable.len() > 0 {
+            return Result.new(move id, move scope, Status.Available, "${upgradable.len()} upgradable", move dur)
+        }
+        return Result.new(move id, move scope, Status.UpToDate, "${installed.len()} current", move dur)
+    }
+    if upgradable.len() == 0 {
+        let dur = duration_text(timer)
+        return Result.new(move id, move scope, Status.UpToDate, "${installed.len()} current", move dur)
+    }
+    let to_upgrade = upgradable.len()
+    eprintln_if(cfg, "Upgrading $to_upgrade npm global package(s)...")
+    let failures = 0u64
+    for pkg in upgradable {
+        match probe_unbounded(npm, ["install", "-g", pkg.clone()]) {
+            .Some(out) => {
+                if !exit_zero(out.status) {
+                    failures += 1
+                }
+            },
+            .None => failures += 1,
+        }
+    }
+    let dur = duration_text(timer)
+    if failures == 0 {
+        Result.new(move id, move scope, Status.Updated, "$to_upgrade upgraded", move dur)
+    } else {
+        Result.new(move id, move scope, Status.Failed, "$failures package(s) failed", move dur)
+    }
+}

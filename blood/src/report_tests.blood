@@ -1,0 +1,191 @@
+/// REPL smoke tests for the pure reporting, parsing, and planning paths.
+/// Everything here runs inside the WebAssembly compiler's evaluator; only
+/// std.sys.* callers (the engines) stay type-check-only.
+namespace aiup
+
+// --- summary_outcome --------------------------------------------------------
+
+test "summary_outcome renders version-like details verbatim" {
+    assert summary_outcome("UPDATED", "1.2.3") == "Updated to 1.2.3"
+    assert summary_outcome("UPDATED", "Upgraded tools") == "Update completed"
+    assert summary_outcome("UP TO DATE", "v2.0.0") == "Current: v2.0.0"
+    assert summary_outcome("UPDATE AVAIL", "3.1.0") == "Available: 3.1.0"
+    assert summary_outcome("UPDATE AVAIL", "brew outdated") == "Update available"
+    assert summary_outcome("FAILED", "whatever") == "See diagnostic below"
+    assert summary_outcome("CLEANED", "") == "Cleanup complete"
+}
+
+// --- count ------------------------------------------------------------------
+
+test "count tallies each status family" {
+    let rows: Vec<Result> = [Result.new("agy", "CLI", Status.Updated, "1.0.0", "1.0s"),
+         Result.new("claude", "CLI", Status.UpToDate, "2.0.0", "0.5s"),
+         Result.new("hermes", "CLI", Status.Skipped, "Store", "0.1s"),
+         Result.new("uv-tools", "CLI", Status.Available, "1.0", "0.2s"),
+         Result.new("opencode", "CLI", Status.Failed, "boom", "3.0s")]
+    let c = count(rows)
+    assert c.total == 5
+    assert c.updated == 1
+    assert c.up_to_date == 1
+    assert c.skipped == 1
+    assert c.available == 1
+    assert c.failed == 1
+    assert c.cleaned == 0
+    assert c.cached == 0
+}
+
+test "render_dashboard includes every row and the tally line" {
+    let s = Summary {
+        version: "1.3.4",
+        os: "Linux",
+        arch: "x86_64",
+        pkg_manager: "dnf",
+        mode: "update",
+        counts: count([Result.new("agy", "CLI", Status.Updated, "1.0.0", "1.0s"),
+         Result.new("claude", "CLI", Status.UpToDate, "2.0.0", "0.5s"),
+         Result.new("hermes", "CLI", Status.Skipped, "Store", "0.1s"),
+         Result.new("uv-tools", "CLI", Status.Available, "1.0", "0.2s"),
+         Result.new("opencode", "CLI", Status.Failed, "boom", "3.0s")]),
+        results: [Result.new("agy", "CLI", Status.Updated, "1.0.0", "1.0s"),
+         Result.new("claude", "CLI", Status.UpToDate, "2.0.0", "0.5s"),
+         Result.new("hermes", "CLI", Status.Skipped, "Store", "0.1s"),
+         Result.new("uv-tools", "CLI", Status.Available, "1.0", "0.2s"),
+         Result.new("opencode", "CLI", Status.Failed, "boom", "3.0s")],
+    }
+    let out = render_dashboard(s)
+    assert out.contains("AIUP Sync Summary Dashboard")
+    assert out.contains("agy")
+    assert out.contains("opencode")
+    assert out.contains("Total: 5 items")
+    assert out.contains("1 updated")
+    assert out.contains("1 failed")
+}
+
+test "render_skip_reasons explains skips with their reason" {
+    let r = Result.with_reason(
+        Result.new("hermes", "CLI", Status.Skipped, "Store (MSIX)", "0.1s"),
+        "the Store owns this package",
+    )
+    let s = Summary {
+        version: "1.3.4", os: "Linux", arch: "x86_64", pkg_manager: "dnf",
+        mode: "update", counts: count([r.clone()]), results: [r],
+    }
+    let out = render_skip_reasons(s)
+    assert out.contains("the Store owns this package")
+    assert out.contains("hermes")
+}
+
+// --- parse -------------------------------------------------------------------
+
+test "parse defaults to update mode with jobs=4" {
+    let parsed = try parse([])
+    match parsed {
+        .Ok(cfg) => {
+            assert cfg.mode is Mode.Update
+            assert cfg.jobs == 4
+            assert !cfg.json
+            assert !cfg.no_clean
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse -c selects check mode" {
+    let parsed = try parse(["-c"])
+    match parsed {
+        .Ok(cfg) => assert cfg.mode is Mode.Check,
+        .Err(_) => assert false,
+    }
+}
+
+test "parse -C selects clean mode" {
+    let parsed = try parse(["-C"])
+    match parsed {
+        .Ok(cfg) => {
+            assert cfg.mode is Mode.Clean
+            assert cfg.filter is Filter.Clean
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse --json -l selects list mode with json output" {
+    let parsed = try parse(["--json", "-l"])
+    match parsed {
+        .Ok(cfg) => {
+            assert cfg.mode is Mode.List
+            assert cfg.json
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse an unknown flag is an error with usage" {
+    let parsed = try parse(["--bogus"])
+    match parsed {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.show_usage
+            assert e.message.contains("--bogus")
+        },
+    }
+}
+
+test "parse --jobs out of range is rejected" {
+    let parsed = try parse(["--jobs", "99"])
+    match parsed {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("--jobs"),
+    }
+}
+
+test "parse -o collects the only-targets lowercased" {
+    let parsed = try parse(["-o", "AGY,Kilo"])
+    match parsed {
+        .Ok(cfg) => {
+            assert cfg.only.len() == 2
+            assert cfg.only[0] == "agy"
+            assert cfg.only[1] == "kilo"
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse --self-update cannot be combined with -c" {
+    let parsed = try parse(["--self-update", "-c"])
+    match parsed {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("self-update"),
+    }
+}
+
+// --- plan --------------------------------------------------------------------
+
+test "mode_label spells the modes" {
+    let update_cfg = Config.default()
+    assert mode_label(update_cfg) == "update"
+    let clean_cfg = Config.default()
+    clean_cfg.mode = Mode.Clean
+    assert mode_label(clean_cfg) == "clean"
+}
+
+test "dry_run_skip skips unverifiable targets in check mode only" {
+    let check_cfg = Config.default()
+    check_cfg.mode = Mode.Check
+    let plain = Target { id: "goose", title: "Goose CLI", scope: Scope.Cli, engine: "goose", check_mode: false, parallel_safe: true, owner: "" }
+    assert dry_run_skip(check_cfg, plain) is .Some(why) && why.contains("goose")
+    let update_cfg = Config.default()
+    let plain2 = Target { id: "goose", title: "Goose CLI", scope: Scope.Cli, engine: "goose", check_mode: false, parallel_safe: true, owner: "" }
+    assert dry_run_skip(update_cfg, plain2) is .None
+    let checkable = Target { id: "goose", title: "Goose CLI", scope: Scope.Cli, engine: "goose", check_mode: true, parallel_safe: true, owner: "" }
+    assert dry_run_skip(check_cfg, checkable) is .None
+}
+
+// --- naming -------------------------------------------------------------------
+
+test "inventory_key maps hyphenated ids to the JSON keys" {
+    assert inventory_key("uv-tools") == "uv_tools"
+    assert inventory_key("cowork-os") == "cowork_os"
+    assert inventory_key("hermes-desktop") == "hermes_desktop"
+    assert inventory_key("agy") == "agy"
+}

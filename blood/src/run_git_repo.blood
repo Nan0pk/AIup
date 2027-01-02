@@ -1,0 +1,160 @@
+/// The port of `sync_git_desktop_repo`: keep a local git checkout (CoWork-OS,
+/// Orkas) on its upstream branch, rebuild it, and never touch a dirty tree
+/// without `--force-git`. `.None` means the repo is not a checkout aiup
+/// manages, and no report row is recorded — matching the Bash original.
+namespace aiup
+
+/// Runs `git` inside `dir`, capturing stdout/stderr. `.None` = not spawnable.
+priv fn probe_in_dir(dir: str, prog: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, PROBE_TIMEOUT_NS)
+    let out: Option<std.sys.Output> = try { std.sys.Process.run_status(cmd)? }
+    out
+}
+
+/// `git <args>` inside `dir`, stdout trimmed, `""` when spawning fails.
+priv fn git_out(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    match probe_in_dir(dir, "git", args) {
+        .Some(o) => o.stdout.trim(),
+        .None => "",
+    }
+}
+
+/// The number of porcelain status lines (local edits).
+priv fn dirty_count(dir: str) -> u64 needs { std.sys.Process } {
+    match probe_in_dir(dir, "git", ["status", "--porcelain"]) {
+        .None => 0,
+        .Some(o) => {
+            let n: u64 = 0
+            for line in o.stdout.lines() {
+                if !line.trim().is_empty() {
+                    n += 1
+                }
+            }
+            n
+        },
+    }
+}
+
+/// Syncs one repo. `.None` — no row recorded (not a checkout, or filtered out).
+pub fn sync_git_desktop_repo(cfg: Config, id: str, title: str, repo_dir: str, build_cmd: str, timer: std.time.Timer) -> Option<Result> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    // Bash: `[[ -d "${repo_dir}/.git" ]] || return 0` — silently, no row.
+    match lstat_kind(join_path(repo_dir, ".git")) {
+        .Some(std.sys.FileKind.Dir) => (),
+        _ => return .None,
+    }
+    let scope = "DESKTOP"
+    let row_target = Target {
+        id: id.clone(),
+        title: title.clone(),
+        scope: Scope.Desktop,
+        engine: "git",
+        check_mode: true,
+        parallel_safe: false,
+        owner: "the upstream repository",
+    }
+    if !should_run(cfg, row_target) {
+        return .None
+    }
+    eprintln_if(cfg, "Checking local git working tree ($repo_dir)...")
+    let dirty = dirty_count(repo_dir)
+    let local_sha = git_out(repo_dir, ["rev-parse", "HEAD"])
+    let fallback = "origin/main"
+    let upstream = git_out(repo_dir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    let upstream = if upstream.is_empty() { fallback } else { upstream }
+    let split: Option<std.text.Pair> = try { upstream.split_once("/")? }
+    let remote = match split {
+        .Some(p) => p.before.clone(),
+        .None => "origin",
+    }
+    let branch = match split {
+        .Some(p) => p.after.clone(),
+        .None => "main",
+    }
+
+    if cfg.mode == Mode.Check {
+        let remote_sha = git_out(repo_dir, ["ls-remote", remote.clone(), "refs/heads/$branch"])
+        let sha = std.text.split_whitespace(remote_sha)
+        let remote_sha = if sha.len() > 0 { sha[0].clone() } else { "" }
+        let dur = duration_text(timer)
+        if !remote_sha.is_empty() && remote_sha != local_sha {
+            let note = if dirty > 0 { "New commits on $upstream ($dirty local edits)" } else { "New commits on $upstream" }
+            return .Some(Result.new(id.clone(), scope, Status.Available, note, move dur))
+        }
+        if dirty > 0 {
+            return .Some(Result.new(id.clone(), scope, Status.Dirty, "$dirty edits (up to date)", move dur))
+        }
+        return .Some(Result.new(id.clone(), scope, Status.UpToDate, "Matches $upstream", move dur))
+    }
+
+    if dirty > 0 && !cfg.force_git {
+        let dur = duration_text(timer)
+        return .Some(Result.with_reason(
+            Result.new(id.clone(), scope, Status.Dirty, "$dirty edits", move dur),
+            "the working tree has $dirty uncommitted file(s); pass --force-git to stash and restore them around the pull"))
+    }
+    let stashed = false
+    if cfg.force_git && dirty > 0 {
+        eprintln_if(cfg, "Stashing $dirty local change(s) (--force-git)...")
+        match probe_in_dir(repo_dir, "git", ["stash", "push", "-u", "-m", "Auto-stashed by aiup"]) {
+            .Some(o) => {
+                if exit_zero(o.status) {
+                    stashed = true
+                }
+            },
+            .None => (),
+        }
+    }
+
+    eprintln_if(cfg, "Pulling latest commits from $upstream...")
+    let pull = probe_in_dir(repo_dir, "git", ["pull", "--ff-only", "--progress", remote.clone(), branch.clone()])
+    let (pull_rc, pull_out) = match pull {
+        .None => (255u8, ""),
+        .Some(o) => (exit_code(o.status), "${o.stdout}\n${o.stderr}"),
+    }
+    if pull_rc != 0 {
+        if stashed {
+            match probe_in_dir(repo_dir, "git", ["stash", "pop"]) {
+                .None => (),
+                .Some(_) => (),
+            }
+        }
+        let dur = duration_text(timer)
+        return .Some(Result.with_reason(
+            Result.new(id.clone(), scope, Status.Failed, "Git pull error", move dur),
+            "git pull --ff-only exited $pull_rc (non-fast-forward, diverged, or network)"))
+    }
+    if contains_ci(pull_out, "Already up to date") {
+        if stashed {
+            match probe_in_dir(repo_dir, "git", ["stash", "pop"]) {
+                .None => (),
+                .Some(_) => (),
+            }
+        }
+        let dur = duration_text(timer)
+        return .Some(Result.new(id.clone(), scope, Status.UpToDate, "Already up to date", move dur))
+    }
+
+    eprintln_if(cfg, "Running build/dependency sync: $build_cmd")
+    let build = probe_in_dir(repo_dir, "bash", ["-lc", build_cmd.clone()])
+    let build_rc = match build {
+        .None => 255u8,
+        .Some(o) => exit_code(o.status),
+    }
+    if stashed {
+        match probe_in_dir(repo_dir, "git", ["stash", "pop"]) {
+            .None => (),
+            .Some(_) => (),
+        }
+    }
+    let dur = duration_text(timer)
+    if build_rc != 0 {
+        .Some(Result.new(id.clone(), scope, Status.Failed, "Build failed ($build_rc)", move dur))
+    } else {
+        .Some(Result.new(id.clone(), scope, Status.Updated, "Pulled & built", move dur))
+    }
+}

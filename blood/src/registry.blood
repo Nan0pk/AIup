@@ -1,0 +1,347 @@
+/// The target registry: every CLI harness, desktop app, and housekeeping
+/// module aiup knows about, with the metadata the planner and the report need.
+///
+/// The Bash original spreads this information across `usage`, `should_run`,
+/// `get_version`, and the parallel allowlist. Here it is one table.
+namespace aiup
+
+/// Which section a target belongs to.
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    Cli,
+    Desktop,
+    Clean,
+}
+
+/// One updatable target.
+@derive(Show)
+pub struct Target {
+    /// The id used by `-o`, `-s`, and the report.
+    pub id: str,
+    /// The display title used by the dashboard and cards.
+    pub title: str,
+    pub scope: Scope,
+    /// How the target is driven, for the inventory table.
+    pub engine: str,
+    /// Whether the target can be checked without changing anything. A dry run
+    /// (`-c`) skips the targets that cannot.
+    pub check_mode: bool,
+    /// Whether the target's own updater is independent enough to run in the
+    /// bounded worker pool.
+    pub parallel_safe: bool,
+    /// Who owns the update when aiup must not touch the files itself.
+    pub owner: str,
+}
+
+/// Every target aiup manages, in dashboard order.
+pub fn targets() -> Vec<Target> {
+    [
+        Target {
+            id: "agy",
+            title: "Google Antigravity",
+            scope: Scope.Cli,
+            engine: "agy",
+            check_mode: false,
+            parallel_safe: true,
+            owner: "",
+        },
+        Target {
+            id: "claude",
+            title: "Claude Code",
+            scope: Scope.Cli,
+            engine: "claude",
+            check_mode: false,
+            parallel_safe: true,
+            owner: "",
+        },
+        Target {
+            id: "codex",
+            title: "OpenAI Codex",
+            scope: Scope.Cli,
+            engine: "codex",
+            check_mode: false,
+            parallel_safe: true,
+            owner: "",
+        },
+        Target {
+            id: "hermes",
+            title: "Hermes Agent",
+            scope: Scope.Cli,
+            engine: "hermes",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "the install that owns the package files",
+        },
+        Target {
+            id: "opencode",
+            title: "OpenCode CLI",
+            scope: Scope.Cli,
+            engine: "opencode",
+            check_mode: false,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "mimo",
+            title: "Xiaomi Mimocode",
+            scope: Scope.Cli,
+            engine: "mimo",
+            check_mode: false,
+            parallel_safe: true,
+            owner: "",
+        },
+        Target {
+            id: "kilo",
+            title: "Kilo Agent",
+            scope: Scope.Cli,
+            engine: "kilo",
+            check_mode: false,
+            parallel_safe: true,
+            owner: "",
+        },
+        Target {
+            id: "goose",
+            title: "Goose CLI",
+            scope: Scope.Cli,
+            engine: "goose",
+            check_mode: false,
+            parallel_safe: true,
+            owner: "",
+        },
+        Target {
+            id: "uv-tools",
+            title: "Python uv Tools",
+            scope: Scope.Cli,
+            engine: "uv tool",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "pip-ai",
+            title: "Python pip AI Tools",
+            scope: Scope.Cli,
+            engine: "pip (AI packages)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "npm-globals",
+            title: "NPM AI Globals",
+            scope: Scope.Cli,
+            engine: "npm (global)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "ollama",
+            title: "Ollama Runtime",
+            scope: Scope.Cli,
+            engine: "ollama",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "lms",
+            title: "LM Studio CLI",
+            scope: Scope.Cli,
+            engine: "lms",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "chatgpt",
+            title: "ChatGPT Desktop",
+            scope: Scope.Desktop,
+            engine: "App (RPM/DEB/MSIX/macOS)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "opencode-desktop",
+            title: "OpenCode Desktop",
+            scope: Scope.Desktop,
+            engine: "App (RPM/DEB/AppImage/Win)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "aionui",
+            title: "AionUi Workspace",
+            scope: Scope.Desktop,
+            engine: "Electron (app.asar/winget)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "antigravity-desktop",
+            title: "Antigravity IDE",
+            scope: Scope.Desktop,
+            engine: "IDE (app.asar/pkg)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "zcode",
+            title: "ZCode Desktop",
+            scope: Scope.Desktop,
+            engine: "Electron (ZCode/winget)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "copilot",
+            title: "Microsoft Copilot",
+            scope: Scope.Desktop,
+            engine: "App / gh-copilot CLI",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "claude-desktop",
+            title: "Claude Desktop",
+            scope: Scope.Desktop,
+            engine: "App (Anthropic.Claude)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "codex-desktop",
+            title: "Codex Desktop",
+            scope: Scope.Desktop,
+            engine: "App (OpenAI.Codex)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "cowork-os",
+            title: "CoWork-OS Desktop",
+            scope: Scope.Desktop,
+            engine: "Electron (~/CoWork-OS)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "orkas",
+            title: "Orkas Desktop Client",
+            scope: Scope.Desktop,
+            engine: "Electron (~/Orkas)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "hermes-desktop",
+            title: "Hermes Desktop UI",
+            scope: Scope.Desktop,
+            engine: "UI (hermes/MSIX)",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "the Store package or the hermes source build",
+        },
+        Target {
+            id: "clean-uv",
+            title: "Python uv Cache",
+            scope: Scope.Clean,
+            engine: "uv cache prune",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "clean-npm",
+            title: "NPM Cache & Logs",
+            scope: Scope.Clean,
+            engine: "npm cache verify",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "clean-pip",
+            title: "Python Pip Cache",
+            scope: Scope.Clean,
+            engine: "pip cache purge",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "clean-installers",
+            title: "Installer Packages",
+            scope: Scope.Clean,
+            engine: "cached installer files",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "clean-git",
+            title: "Git Housekeeping",
+            scope: Scope.Clean,
+            engine: "git gc --auto",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "clean-electron",
+            title: "Electron Archives",
+            scope: Scope.Clean,
+            engine: "electron cache",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+        Target {
+            id: "clean-dnf",
+            title: "DNF / APT Cache",
+            scope: Scope.Clean,
+            engine: "dnf clean / apt autoclean",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "an active sudo session",
+        },
+        Target {
+            id: "clean-dumps",
+            title: "Crash Dumps",
+            scope: Scope.Clean,
+            engine: "Crashpad dumps",
+            check_mode: true,
+            parallel_safe: false,
+            owner: "",
+        },
+    ]
+}
+
+/// Finds a target by id.
+pub fn find(targets: Vec<Target>, id: str) -> Option<Target> {
+    for target in targets {
+        if target.id == id {
+            return .Some(target.clone())
+        }
+    }
+    .None
+}
+
+/// The dashboard label for a scope.
+pub fn scope_label(scope: Scope) -> str {
+    match scope {
+        Scope.Cli => "CLI",
+        Scope.Desktop => "DESKTOP",
+        Scope.Clean => "CLEAN",
+    }
+}

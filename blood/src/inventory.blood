@@ -1,0 +1,101 @@
+/// The inventory model and its JSON, ported from `emit_inventory_json`.
+///
+/// The Bash original shells out to Python or jq to print the same document;
+/// the port derives it from typed structs. The key order and the two-space
+/// indentation match what `emit_inventory_json` printed (`json.dumps(indent=2)`).
+namespace aiup
+
+/// Detected versions, keyed exactly as the Bash inventory JSON keys them.
+@derive(Show, std.Json)
+pub struct CliHarnesses {
+    pub agy: str,
+    pub claude: str,
+    pub codex: str,
+    pub hermes: str,
+    pub opencode: str,
+    pub mimo: str,
+    pub kilo: str,
+    pub goose: str,
+    pub uv_tools: str,
+    pub pip_ai: str,
+    pub npm_globals: str,
+    pub ollama: str,
+    pub lms: str,
+}
+
+/// Detected desktop app versions, keyed exactly as the Bash inventory JSON keys them.
+@derive(Show, std.Json)
+pub struct DesktopApps {
+    pub chatgpt: str,
+    pub opencode_desktop: str,
+    pub aionui: str,
+    pub antigravity_desktop: str,
+    pub zcode: str,
+    pub copilot: str,
+    pub claude_desktop: str,
+    pub codex_desktop: str,
+    pub cowork_os: str,
+    pub orkas: str,
+    pub hermes_desktop: str,
+}
+
+/// The full inventory, ready for either renderer.
+@derive(Show, std.Json)
+pub struct Inventory {
+    pub version: str,
+    pub os: str,
+    pub arch: str,
+    pub pkg_manager: str,
+    pub cli_harnesses: CliHarnesses,
+    pub desktop_apps: DesktopApps,
+}
+
+/// Builds an inventory from its parts.
+pub fn Inventory.new(move version: str, move os: str, move arch: str, move pkg_manager: str,
+        move cli_harnesses: CliHarnesses, move desktop_apps: DesktopApps) -> Inventory {
+    Inventory { version, os, arch, pkg_manager, cli_harnesses, desktop_apps }
+}
+
+/// The inventory JSON exactly as `emit_inventory_json` prints it.
+pub fn Inventory.to_json(inv: Inventory) -> str {
+    std.json.encode_pretty(inv)
+}
+
+/// Mirrors `summarize_list_items`: "none" / "not installed" (and empty) pass
+/// through; a single-item "tool" listing prints the bare package name; anything
+/// else is a count of items.
+pub fn summarize_list_items(raw: str, noun: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return "none"
+    }
+    if t == "none" || t == "not installed" {
+        return t.clone()
+    }
+    let items = std.text.split_whitespace(t)
+    if items.len() == 1 && noun == "tool" {
+        let first = items[0].clone()
+        let split: Option<std.text.Pair> = try { first.split_once("@")? }
+        return match split {
+            .Some(p) => p.before.clone(),
+            .None => first,
+        }
+    }
+    "${items.len()} ${noun}(s)"
+}
+
+/// Maps a registry id to its inventory JSON key spelling.
+pub fn inventory_key(id: str) -> str {
+    match id {
+        "uv-tools" => "uv_tools",
+        "pip-ai" => "pip_ai",
+        "npm-globals" => "npm_globals",
+        "opencode-desktop" => "opencode_desktop",
+        "antigravity-desktop" => "antigravity_desktop",
+        "claude-desktop" => "claude_desktop",
+        "codex-desktop" => "codex_desktop",
+        "cowork-os" => "cowork_os",
+        "hermes-desktop" => "hermes_desktop",
+        _ => id.clone(),
+    }
+}

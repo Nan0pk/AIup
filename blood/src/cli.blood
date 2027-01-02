@@ -1,0 +1,171 @@
+/// Command-line parsing. The Bash original parses by hand and so does the
+/// port: aiup's flags are mode selectors rather than one options struct, and
+/// the exact error text and exit codes are part of its contract.
+namespace aiup
+
+/// A command-line error: the message to print, and whether usage follows.
+@derive(Show)
+pub struct CliError {
+    pub message: str,
+    pub show_usage: bool,
+}
+
+/// Parses `args` — every argument after argv[0], like Bash's `"$@"` — into a
+/// `Config`, or fails with the error text aiup prints. Help and version
+/// short-circuit.
+pub fn parse(args: Vec<str>) -> Config fails { CliError } {
+    let cfg = Config.default()
+    let list = false
+    let dry_run = false
+    let self_update = false
+    let i = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            cfg.help = true
+            return cfg
+        }
+        if arg == "-v" || arg == "--version" {
+            cfg.version = true
+            return cfg
+        }
+        if arg == "-l" || arg == "--list" {
+            list = true
+        } else if arg == "--self-update" {
+            self_update = true
+        } else if arg == "-c" || arg == "--check" {
+            dry_run = true
+        } else if arg == "-C" || arg == "--clean" || arg == "--debloat" {
+            cfg.filter = Filter.Clean
+        } else if arg == "--no-clean" || arg == "--skip-clean" || arg == "--skip-cleanup" {
+            cfg.no_clean = true
+        } else if arg == "-S" || arg == "--sudo" {
+            cfg.force_preauth = true
+        } else if arg == "--no-sudo" {
+            cfg.no_sudo = true
+        } else if arg == "--cli" {
+            cfg.filter = Filter.Cli
+        } else if arg == "--desktop" {
+            cfg.filter = Filter.Desktop
+        } else if arg == "--json" {
+            cfg.json = true
+        } else if arg == "--force-git" {
+            cfg.force_git = true
+        } else if arg == "-j" || arg == "--jobs" {
+            let value = need_value(args, i, arg)?
+            let jobs: Option<u64> = try { std.num.parse_u64(value)? }
+            match jobs {
+                .Some(n) if n >= 1 && n <= 16 => cfg.jobs = n,
+                _ => fail CliError {
+                    message: "aiup: --jobs requires an integer from 1 through 16.",
+                    show_usage: false,
+                },
+            }
+            i += 1
+        } else if arg == "-o" || arg == "--only" {
+            let value = need_value(args, i, arg)?
+            for name in std.text.split(value, ",") {
+                let clean = std.text.ascii_lower_str(name.trim())
+                if !clean.is_empty() {
+                    cfg.only.push(clean)
+                }
+            }
+            i += 1
+        } else if arg == "-s" || arg == "--skip" {
+            let value = need_value(args, i, arg)?
+            for name in std.text.split(value, ",") {
+                let clean = std.text.ascii_lower_str(name.trim())
+                if !clean.is_empty() {
+                    cfg.skip.push(clean)
+                }
+            }
+            i += 1
+        } else if arg == "--no-color" {
+            // Colour is detected from the terminal; the flag only forces it off.
+        } else {
+            fail CliError { message: "Unknown option: $arg", show_usage: true }
+        }
+        i += 1
+    }
+
+    if self_update {
+        if dry_run || list || cfg.filter != Filter.All || cfg.only.len() > 0 || cfg.skip.len() > 0 {
+            fail CliError {
+                message: "aiup: --self-update cannot be combined with check, inventory, or target filters.",
+                show_usage: false,
+            }
+        }
+        cfg.mode = Mode.SelfUpdate
+        return cfg
+    }
+
+    if list {
+        cfg.mode = Mode.List
+    } else if dry_run {
+        cfg.mode = Mode.Check
+    } else if cfg.filter == Filter.Clean {
+        cfg.mode = Mode.Clean
+    } else {
+        cfg.mode = Mode.Update
+    }
+    cfg
+}
+
+priv fn need_value(args: Vec<str>, at: u64, opt: str) -> str fails { CliError } {
+    if at + 1 >= args.len() {
+        fail CliError { message: "Option $opt requires a non-empty value.", show_usage: false }
+    }
+    let value = args[at + 1].clone()
+    if value.is_empty() || value.starts_with("-") {
+        fail CliError { message: "Option $opt requires a non-empty value.", show_usage: false }
+    }
+    value
+}
+
+/// The help text, generated from the registry so the target list cannot drift.
+pub fn usage(version: str) -> str {
+    let out = ""
+    out.push("AIUP - Universal AI Harness & Desktop App Updater\n")
+    out.push("Version $version  -  https://github.com/Nan0pk/AIup\n\n")
+    out.push("USAGE:\n    aiup [OPTIONS]\n    uai  [OPTIONS]\n\n")
+    out.push("OPTIONS:\n")
+    out.push("    -h, --help       Show this documentation\n")
+    out.push("    -v, --version    Show version number\n")
+    out.push("    -l, --list       List detected apps and versions\n")
+    out.push("    -c, --check      Target dry run; nothing is changed\n")
+    out.push("    -C, --clean      Housekeeping and cache debloat only\n")
+    out.push("    --self-update    Update AIup itself, then exit\n")
+    out.push("    --no-clean       Skip the post-update debloat pass\n")
+    out.push("    --cli            Only CLI harnesses and agent runtimes\n")
+    out.push("    --desktop        Only desktop AI apps and workspaces\n")
+    out.push("    -o, --only       Only these targets (comma-separated)\n")
+    out.push("    -s, --skip       Skip these targets (comma-separated)\n")
+    out.push("    -j, --jobs N     Updaters to run at once (1-16, default 4)\n")
+    out.push("    -S, --sudo       Pre-authenticate sudo once\n")
+    out.push("    --no-sudo        Never prompt for elevation\n")
+    out.push("    --force-git      Stash, pull, and restore dirty checkouts\n")
+    out.push("    --json           Machine-readable results\n")
+    out.push("    --no-color       Disable coloured output\n\n")
+    out.push("SUPPORTED TARGETS:\n")
+    out.push("  CLI:      ${target_ids(Scope.Cli)}\n")
+    out.push("  Desktop:  ${target_ids(Scope.Desktop)}\n")
+    out.push("  Cleanup:  ${target_ids(Scope.Clean)}\n\n")
+    out.push("EXAMPLES:\n")
+    out.push("    aiup                 Update everything, then debloat\n")
+    out.push("    aiup -l              Inventory of installed versions\n")
+    out.push("    aiup -c              Dry run; nothing is changed\n")
+    out.push("    aiup -C              Housekeeping only\n")
+    out.push("    aiup -o claude,zcode Only these targets\n")
+    out.push("    aiup -l --json       Inventory as JSON\n")
+    out
+}
+
+priv fn target_ids(scope: Scope) -> str {
+    let names = Vec.new<str>()
+    for target in targets() {
+        if target.scope == scope {
+            names.push(target.id.clone())
+        }
+    }
+    std.text.join(names, ", ")
+}

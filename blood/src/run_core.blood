@@ -1,0 +1,577 @@
+/// The shared engine core: durations, case-insensitive matchers, and the
+/// three generic engines (self-updaters, winget apps, repository managers),
+/// plus the GitHub-release checker. Ported from `bin/aiup`.
+namespace aiup
+
+/// Case-insensitive substring test.
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    std.text.ascii_lower_str(haystack).contains(std.text.ascii_lower_str(needle))
+}
+
+/// Strips one leading `v` or `V`, like `${v#v}`.
+pub fn strip_v(s: str) -> str {
+    if s.starts_with("v") || s.starts_with("V") {
+        s[1..].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// The `CLI`/`DESKTOP`/`CLEAN` scope label the report uses.
+pub fn scope_of(target: Target) -> str {
+    scope_label(target.scope)
+}
+
+/// Elapsed time in the `"%.1fs"` shape the dashboard prints, from a monotonic timer.
+pub fn duration_text(start: std.time.Timer) -> str needs { std.sys.Clock } {
+    let tenths = std.time.Timer.elapsed_ns(start) / 100_000_000
+    "${tenths / 10}.${tenths % 10}s"
+}
+
+/// Runs a command without a timeout (the actuators: `claude update` can
+/// legitimately run for minutes). `.None` means the program could not be
+/// spawned at all; a non-zero exit is captured, not raised.
+pub fn probe_unbounded(prog: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: Option<std.sys.Output> = try { std.sys.Process.run_status(cmd)? }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Generic self-updater engine (agy, claude, codex, opencode, mimo, kilo, goose)
+// ---------------------------------------------------------------------------
+
+priv fn self_updater_subcommand(id: str) -> str {
+    match id {
+        "opencode" | "mimo" | "kilo" => "upgrade",
+        _ => "update",
+    }
+}
+
+priv fn uptodate_match(id: str, out_lower: str) -> bool {
+    match id {
+        "agy" | "goose" => out_lower.contains("already on the latest"),
+        "claude" | "codex" => out_lower.contains("up to date") || (out_lower.contains("already") && out_lower.contains("latest")),
+        "opencode" | "mimo" | "kilo" => out_lower.contains("already installed") || out_lower.contains("up to date"),
+        _ => false,
+    }
+}
+
+priv fn updated_match(id: str, out_lower: str) -> bool {
+    match id {
+        "agy" => out_lower.contains("success") || out_lower.contains("updated"),
+        "claude" => out_lower.contains("updated from") || out_lower.contains("successfully updated"),
+        "codex" => out_lower.contains("updating codex cli from") || out_lower.contains("updated from"),
+        "opencode" | "mimo" | "kilo" => out_lower.contains("upgrade complete") || out_lower.contains("upgraded"),
+        "goose" => out_lower.contains("successfully"),
+        _ => false,
+    }
+}
+
+/// The port of `run_self_updater_cli`. The Bash original silently dropped
+/// missing binaries from the report; the port records a SKIPPED row so the
+/// totals cannot hide an absent tool.
+pub fn run_self_updater(cfg: Config, target: Target) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let id = target.id.clone()
+    let scope = scope_of(target)
+    let bare = strip_v(id.clone())
+
+    let bin = match std.sys.which(id, std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p,
+        .None => {
+            let dur = duration_text(timer)
+            return Result.with_reason(
+                Result.new(move id, move scope, Status.Skipped, "not installed", move dur),
+                "$bare is not on PATH; install it (or put it on PATH) so aiup can drive its updater")
+        },
+    }
+
+    let curr_v = detect(id)
+    if cfg.mode == Mode.Check {
+        if !target.check_mode {
+            eprintln_if(cfg, "Installed version: $curr_v")
+            let dur = duration_text(timer)
+            return Result.with_reason(
+                Result.new(move id, move scope, Status.Skipped, "v${strip_v(curr_v)} (no CLI --check)", move dur),
+                dry_run_skip(cfg, target) ?? "dry run; nothing was changed")
+        }
+    }
+
+    eprintln_if(cfg, "Connecting to the upstream update manifest for $id...")
+    let subcmd = self_updater_subcommand(id)
+    let out = match probe_unbounded(bin, [subcmd.clone()]) {
+        .Some(o) => o,
+        .None => {
+            let dur = duration_text(timer)
+            return Result.with_reason(
+                Result.new(move id, move scope, Status.Failed, "could not spawn $bare", move dur),
+                "$bare failed to start; check that its installation is intact")
+        },
+    }
+    eprintln_if(cfg, out.stdout)
+    let post_v = detect(id)
+    let dur = duration_text(timer)
+    let rc = exit_code(out.status)
+    let combined = std.text.ascii_lower_str("${out.stdout}\n${out.stderr}")
+
+    if rc != 0 {
+        let reason = last_meaningful_line("${out.stdout}\n${out.stderr}")
+        let reason = if reason.is_empty() { "$bare $subcmd exited $rc without a diagnostic message." } else { reason }
+        return Result.with_reason(
+            Result.new(move id, move scope, Status.Failed, "Exit $rc", move dur),
+            reason)
+    }
+    if post_v != curr_v && !post_v.is_empty() && post_v != "not installed" {
+        return Result.new(move id, move scope, Status.Updated, move post_v, move dur)
+    }
+    if uptodate_match(id, combined.clone()) {
+        return Result.new(move id, move scope, Status.UpToDate, "Current ($post_v)", move dur)
+    }
+    if updated_match(id, combined.clone()) {
+        return Result.new(move id, move scope, Status.Updated, "Upgraded to $post_v", move dur)
+    }
+    Result.new(move id, move scope, Status.UpToDate, "Verified ($post_v)", move dur)
+}
+
+/// Prints progress only in text mode.
+pub fn eprintln_if(cfg: Config, msg: str) needs { std.sys.Stdio } {
+    if !cfg.json && !msg.is_empty() {
+        std.sys.Stdio.eprintln(msg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows winget apps
+// ---------------------------------------------------------------------------
+
+/// Parses the `winget list --exact --id <id>` table into
+/// `(installed, available)`. The separator line is a run of dashes; the
+/// header sits directly above it; columns are located by the `Id`, `Version`
+/// and `Available` header labels. Pure and unit-tested in `tests.blood`.
+pub fn parse_winget_list(raw: str, pkg_id: str) -> Option<(str, str)> {
+    let lines = Vec.new<str>()
+    for line in raw.lines() {
+        let t = line.trim_end()
+        if !t.trim().is_empty() {
+            lines.push(t.clone())
+        }
+    }
+    let sep_idx = -1i64
+    for i in 0..lines.len() {
+        let stripped = lines[i].trim()
+        if stripped.len() >= 10 {
+            let all_dashes = true
+            for c in stripped.chars() {
+                if c != '-' {
+                    all_dashes = false
+                    break
+                }
+            }
+            if all_dashes {
+                sep_idx = i.to_i64()
+                break
+            }
+        }
+    }
+    if sep_idx < 1 {
+        return .None
+    }
+    let hdr = lines[(sep_idx - 1).to_u64()].clone()
+    let idx_id = opt_find(hdr, "Id")
+    let idx_ver = opt_find(hdr, "Version")
+    let idx_avail = opt_find(hdr, "Available")
+    match (idx_id, idx_ver) {
+        (.Some(_), .Some(_)) => (),
+        _ => return .None,
+    }
+    let pkg_lower = std.text.ascii_lower_str(pkg_id)
+    for i in (sep_idx + 1).to_u64()..lines.len() {
+        let row = lines[i].clone()
+        let row_lower = std.text.ascii_lower_str(row)
+        match opt_find(row_lower, pkg_lower) {
+            .None => (),
+            .Some(at) => {
+                let after = row[(at + pkg_id.len())..].trim()
+                let toks = std.text.split_whitespace(after)
+                if toks.len() == 0 {
+                    continue
+                }
+                let ver = toks[0].clone()
+                let avail = ""
+                if idx_avail.is_some() {
+                    if toks.len() >= 3 {
+                        avail = toks[1].clone()
+                    } else if toks.len() == 2 {
+                        let t1 = std.text.ascii_lower_str(toks[1])
+                        if t1 != "winget" && t1 != "msstore" {
+                            avail = toks[1].clone()
+                        }
+                    }
+                }
+                return .Some((ver, avail))
+            },
+        }
+    }
+    .None
+}
+
+priv fn opt_find(s: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = try { std.text.find(s, needle)? }
+    found
+}
+
+/// The port of `run_winget_app`. On non-Windows hosts, or when winget has
+/// no manifest row for `pkg_id`, returns `.None` (the caller emits the
+/// "self-managed" skip row).
+pub fn run_winget_app(cfg: Config, id: str, title: str, scope: str, pkg_id: str, curr_v: str, timer: std.time.Timer) -> Option<Result> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    let winget = match std.sys.which("winget.exe", std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p,
+        .None => std.sys.which("winget", std.sys.WhichMode.AllowScripts)?,
+    }
+    eprintln_if(cfg, "Querying winget manifest ($pkg_id)...")
+    let out = match probe(winget, ["list", "--exact", "--id", pkg_id.clone(), "--accept-source-agreements", "--disable-interactivity"]) {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    let (inst_v, avail_v) = match parse_winget_list(out.stdout, pkg_id) {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let curr = if inst_v.is_empty() { curr_v.clone() } else { inst_v }
+    let upgrade = !avail_v.is_empty() && (avail_v != curr || is_version_gt(avail_v, curr))
+    if !upgrade {
+        let dur = duration_text(timer)
+        return .Some(Result.new(id.clone(), scope.clone(), Status.UpToDate, "Version $curr is current", move dur))
+    }
+    if cfg.mode == Mode.Check {
+        let dur = duration_text(timer)
+        return .Some(Result.new(id.clone(), scope.clone(), Status.Available, avail_v, move dur))
+    }
+    eprintln_if(cfg, "Upgrading $pkg_id via winget ($curr → $avail_v)...")
+    let up = match probe_unbounded(winget, ["upgrade", "--exact", "--id", pkg_id.clone(), "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"]) {
+        .Some(o) => o,
+        .None => {
+            let dur = duration_text(timer)
+            return .Some(Result.new(id.clone(), scope.clone(), Status.Failed, "winget upgrade failed to start", move dur))
+        },
+    }
+    let dur = duration_text(timer)
+    let rc = exit_code(up.status)
+    if rc == 0 {
+        .Some(Result.new(id.clone(), scope.clone(), Status.Updated, avail_v, move dur))
+    } else {
+        .Some(Result.new(id.clone(), scope.clone(), Status.Failed, "winget ($rc)", move dur))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux repository managers (apt / dnf) and the GitHub release checker
+// ---------------------------------------------------------------------------
+
+/// The host's system package manager, or `""`.
+pub fn detect_pkg_manager() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        if std.sys.which("dnf", std.sys.WhichMode.AllowScripts).is_some() {
+            return "dnf"
+        }
+        if std.sys.which("apt-get", std.sys.WhichMode.AllowScripts).is_some() {
+            return "apt"
+        }
+    }
+    if std.os.target() is .MacOs {
+        if std.sys.which("brew", std.sys.WhichMode.AllowScripts).is_some() {
+            return "brew"
+        }
+    }
+    ""
+}
+
+/// `rpm -q` / `dpkg-query -W` for the first of `pkgs` that answers; the
+/// version of a DEB has its Debian revision stripped (`1.2.3-4` → `1.2.3`)
+/// for comparison. `.None` when no supported manager knows the package.
+pub fn get_linux_pkg_version(pkgs: Vec<str>) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let names = pkgs.clone()
+    if std.sys.which("rpm", std.sys.WhichMode.AllowScripts).is_some() {
+        for pkg in names {
+            match probe("rpm", ["-q", "--qf", "%{VERSION}", pkg.clone()]) {
+                .Some(out) => {
+                    if exit_zero(out.status) {
+                        let v = first_line(out.stdout)
+                        if !v.is_empty() {
+                            return .Some((pkg.clone(), v))
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        return .None
+    }
+    if std.sys.which("dpkg-query", std.sys.WhichMode.AllowScripts).is_some() {
+        for pkg in names {
+            match probe("dpkg-query", ["-W", pkg.clone()]) {
+                .Some(out) => {
+                    if exit_zero(out.status) {
+                        let words = std.text.split_whitespace(out.stdout)
+                        if words.len() >= 2 {
+                            return .Some((pkg.clone(), split_debian_revision(words[1].clone())))
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+/// The port of `run_linux_pkg_upgrade`. `scope` is "CLI" or "DESKTOP".
+pub fn run_linux_pkg_upgrade(cfg: Config, id: str, pkg_name: str, curr_v: str, timer: std.time.Timer, scope: str) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let mgr = detect_pkg_manager()
+    if mgr == "dnf" {
+        eprintln_if(cfg, "Checking DNF repository for $pkg_name...")
+        let check = match probe("dnf", ["check-update", pkg_name.clone()]) {
+            .Some(o) => o,
+            .None => {
+                let dur = duration_text(timer)
+                return Result.new(id.clone(), scope.clone(), Status.Failed, "DNF check failed to start", move dur)
+            },
+        }
+        let rc = exit_code(check.status)
+        if rc == 100 {
+            let avail = dnf_avail_version(check.stdout, pkg_name)
+            let avail = if avail.is_empty() { "latest" } else { avail }
+            if cfg.mode == Mode.Check {
+                let dur = duration_text(timer)
+                return Result.new(id.clone(), scope.clone(), Status.Available, avail, move dur)
+            }
+            match privileged(cfg, ["dnf", "upgrade", "-y", pkg_name.clone()]) {
+                .Ok(_) => {
+                    let dur = duration_text(timer)
+                    Result.new(id.clone(), scope.clone(), Status.Updated, avail, move dur)
+                },
+                .Err(122u8) | .Err(125u8) => {
+                    let dur = duration_text(timer)
+                    Result.with_reason(
+                        Result.new(id.clone(), scope.clone(), Status.Skipped, "sudo dnf upgrade", move dur),
+                        "the system package needs root and no sudo session was available (--no-sudo, CI, or a declined prompt)")
+                },
+                .Err(other) => {
+                    let dur = duration_text(timer)
+                    Result.new(id.clone(), scope.clone(), Status.Failed, "DNF error ($other)", move dur)
+                },
+            }
+        } else if rc == 0 {
+            let dur = duration_text(timer)
+            Result.new(id.clone(), scope.clone(), Status.UpToDate, "Version $curr_v is current", move dur)
+        } else {
+            let dur = duration_text(timer)
+            Result.new(id.clone(), scope.clone(), Status.Failed, "DNF check error", move dur)
+        }
+    } else if mgr == "apt" {
+        eprintln_if(cfg, "Checking APT policy for $pkg_name...")
+        let cand = apt_candidate(pkg_name)
+        let cmp = cand.clone()
+        if !cand.is_empty() && cand != "(none)" && is_version_gt(split_debian_revision(cand.clone()), curr_v) {
+            if cfg.mode == Mode.Check {
+                let dur = duration_text(timer)
+                return Result.new(id.clone(), scope.clone(), Status.Available, cand, move dur)
+            }
+            match privileged(cfg, ["apt-get", "install", "-y", "--only-upgrade", pkg_name.clone()]) {
+                .Ok(_) => {
+                    let dur = duration_text(timer)
+                    Result.new(id.clone(), scope.clone(), Status.Updated, cmp, move dur)
+                },
+                .Err(122u8) | .Err(125u8) => {
+                    let dur = duration_text(timer)
+                    Result.with_reason(
+                        Result.new(id.clone(), scope.clone(), Status.Skipped, "sudo apt upgrade", move dur),
+                        "the system package needs root and no sudo session was available (--no-sudo, CI, or a declined prompt)")
+                },
+                .Err(other) => {
+                    let dur = duration_text(timer)
+                    Result.new(id.clone(), scope.clone(), Status.Failed, "APT error ($other)", move dur)
+                },
+            }
+        } else {
+            let dur = duration_text(timer)
+            Result.new(id.clone(), scope.clone(), Status.UpToDate, "Version $curr_v is current", move dur)
+        }
+    } else {
+        let dur = duration_text(timer)
+        Result.with_reason(
+            Result.new(id.clone(), scope.clone(), Status.Skipped, "v$curr_v (no supported repo mgr)", move dur),
+            "no supported repository manager (dnf/apt) is present, so the package cannot be upgraded from here")
+    }
+}
+
+/// The version column for `pkg` in `dnf check-update` output.
+pub fn dnf_avail_version(output: str, pkg_name: str) -> str {
+    for line in output.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() >= 2 && words[0].contains(pkg_name) {
+            return words[1].clone()
+        }
+    }
+    ""
+}
+
+/// The `Candidate:` line of `apt-cache policy <pkg>`.
+pub fn apt_candidate(pkg_name: str) -> str needs { std.sys.Process } {
+    match probe("apt-cache", ["policy", pkg_name.clone()]) {
+        .None => "",
+        .Some(out) => {
+            for line in out.stdout.lines() {
+                let t = line.trim()
+                if t.starts_with("Candidate:") {
+                    let parts: Option<std.text.Pair> = try { t.split_once(":")? }
+                    return match parts {
+                        .Some(p) => p.after.trim(),
+                        .None => "",
+                    }
+                }
+            }
+            ""
+        },
+    }
+}
+
+/// `1.2.3-1ubuntu1` → `1.2.3` for comparison purposes.
+pub fn split_debian_revision(v: str) -> str {
+    match opt_find(v, "-") {
+        .Some(at) => v[0..at].clone(),
+        .None => v.clone(),
+    }
+}
+
+/// Runs a command as root via sudo, if allowed. `.Err(122)` when the user
+/// passed --no-sudo, `.Err(125)` when no sudo session is available
+/// (`sudo -n true` failed), otherwise `.Err(code)` from the wrapped command.
+pub fn privileged(cfg: Config, args: Vec<str>) -> std.Result<(), u8> needs { std.sys.Process } {
+    if cfg.no_sudo {
+        return .Err(122u8)
+    }
+    match probe("sudo", ["-n", "true"]) {
+        .None => return .Err(125u8),
+        .Some(out) => {
+            if !exit_zero(out.status) {
+                return .Err(125u8)
+            }
+        },
+    }
+    let cmd = std.sys.command("sudo")
+    std.sys.arg(mut cmd, "-n")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: Option<std.sys.Output> = try { std.sys.Process.run_status(cmd)? }
+    match out {
+        .None => .Err(125u8),
+        .Some(o) => {
+            if exit_zero(o.status) {
+                .Ok(())
+            } else {
+                .Err(exit_code(o.status))
+            }
+        },
+    }
+}
+
+/// The port of `check_github_release_status`: compare the newest release
+/// tag against the installed version and say whether an update exists.
+/// Nothing is downloaded.
+pub fn check_github_release_status(cfg: Config, id: str, scope: str, repo: str, curr_v: str, timer: std.time.Timer) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    eprintln_if(cfg, "Checking GitHub releases for $repo...")
+    let url = "https://api.github.com/repos/$repo/releases/latest"
+    let latest: Option<str> = match probe("curl", ["-fsSL", "--connect-timeout", "4", "--max-time", "30", url]) {
+        .None => .None,
+        .Some(out) => {
+            if exit_zero(out.status) {
+                json_string_field(out.stdout, "tag_name")
+            } else {
+                .None
+            }
+        },
+    }
+    let latest = match latest {
+        .Some(tag) => strip_v(tag),
+        .None => {
+            let dur = duration_text(timer)
+            return Result.with_reason(
+                Result.new(id.clone(), scope.clone(), Status.Skipped, "GitHub check unavailable (local v${strip_v(curr_v)})", move dur),
+                "the GitHub releases API for $repo could not be reached (offline, rate-limited, or no published release)")
+        },
+    }
+    if is_version_gt(latest, curr_v) {
+        let dur = duration_text(timer)
+        if cfg.mode == Mode.Check {
+            Result.new(id.clone(), scope.clone(), Status.Available, "v$latest", move dur)
+        } else {
+            Result.with_reason(
+                Result.new(id.clone(), scope.clone(), Status.Skipped, "v$latest: unsupported install channel", move dur),
+                "this copy was installed by a channel aiup cannot drive unattended (app store or self-managed); v$latest is available upstream")
+        }
+    } else {
+        let dur = duration_text(timer)
+        Result.new(id.clone(), scope.clone(), Status.UpToDate, "v${strip_v(curr_v)} is current", move dur)
+    }
+}
+
+/// Reads a field out of a JSON object document; `.None` when absent.
+pub fn json_field(doc: str, field: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try { std.json.decode<std.json.Value>(doc)? }
+    let parsed = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let entry: Option<std.json.Value> = try { std.json.Value.get(parsed, field)? }
+    entry
+}
+
+/// The string field `field` of a JSON object document, or `.None`.
+pub fn json_string_field(doc: str, field: str) -> Option<str> {
+    match json_field(doc, field) {
+        .Some(v) => json_value_str(v, ""),
+        .None => .None,
+    }
+}
+
+/// The string field `field` of the object value `v`, or `.None`.
+pub fn json_value_str(v: std.json.Value, field: str) -> Option<str> {
+    if field.is_empty() {
+        return match v {
+            std.json.Value.Str { value } => .Some(value.clone()),
+            _ => .None,
+        }
+    }
+    let entry: Option<std.json.Value> = try { std.json.Value.get(v, field)? }
+    match entry {
+        .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// The latest PyPI version of `pkg`, or `.None`.
+pub fn pypi_latest_version(pkg: str) -> Option<str> needs { std.sys.Process } {
+    let url = "https://pypi.org/pypi/$pkg/json"
+    match probe("curl", ["-s", "--connect-timeout", "3", url]) {
+        .None => .None,
+        .Some(out) => {
+            if !exit_zero(out.status) {
+                return .None
+            }
+            let info = json_field(out.stdout, "info")
+            match info {
+                .Some(v) => json_value_str(v, "version"),
+                .None => .None,
+            }
+        },
+    }
+}

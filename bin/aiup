@@ -445,6 +445,8 @@ usage() {
   echo "    aiup --no-clean         # Update only, skip housekeeping"
   echo "    aiup -o opencode,claude # Target specific apps"
   echo "    aiup -l --json          # Structured JSON inventory for automations"
+  echo "    aiup --blood            # EXPERIMENTAL: run the Blood port from the test branch"
+  echo "                            # (args after --blood go to the port, e.g. aiup --blood -c)"
   exit 0
 }
 
@@ -456,6 +458,69 @@ require_arg_value() {
     exit 2
   fi
 }
+
+# Experimental: run the Blood port of aiup from a branch of this repository
+# instead of this script. `aiup --blood [args...]` (must be the first flag)
+# fetches the tip of AIUP_BLOOD_REF (default: the branch that carries the
+# port) and execs it through the `blood` CLI. It never replaces this script,
+# and it never touches `main`. Everything after --blood is handed to the
+# port verbatim, so e.g. `aiup --blood -c` is a dry run of the port.
+blood_channel() {
+  local ref="${AIUP_BLOOD_REF:-arena/a174c329-aiup}"
+  local blood_bin="${AIUP_BLOOD_BIN:-}"
+  if [[ -z "$blood_bin" ]]; then
+    blood_bin="$(command -v blood 2>/dev/null || true)"
+  fi
+  if [[ -z "$blood_bin" ]]; then
+    cat >&2 <<'EOF'
+aiup --blood: the `blood` CLI was not found on PATH.
+  Install it (any one of):
+    sh <(curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh)
+    # or grab a release from https://github.com/anomalyco/blood/releases (v0.0.30 at time of writing)
+  Then either:  export PATH="$HOME/.blood/bin:$PATH"
+  or point aiup at it:  AIUP_BLOOD_BIN=/path/to/blood aiup --blood
+EOF
+    return 127
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo 'aiup --blood: curl is required to fetch the branch snapshot' >&2
+    return 127
+  fi
+  local tmp
+  tmp="$(mktemp -d 2>/dev/null)" || { echo 'aiup --blood: could not create a temp dir' >&2; return 1; }
+  local url="https://codeload.github.com/Nan0pk/AIup/tar.gz/refs/heads/${ref}"
+  if ! curl -fSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 180 -o "$tmp/repo.tar.gz" "$url"; then
+    echo "aiup --blood: could not fetch ${url}" >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  if ! tar -xzf "$tmp/repo.tar.gz" -C "$tmp"; then
+    echo 'aiup --blood: could not extract the branch snapshot' >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  local snapshot
+  snapshot="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  if [[ -z "$snapshot" || ! -d "$snapshot/blood" ]]; then
+    echo 'aiup --blood: the branch snapshot has no blood/ directory' >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  # Run the port from the extracted copy. The entry is declared in
+  # blood/package.blood (aiup.main), so no build step is needed.
+  ( cd "$snapshot/blood" && "$blood_bin" run -- "$@" )
+  local rc=$?
+  rm -rf "$tmp"
+  return $rc
+}
+
+# Experimental Blood channel (see the blood_channel definition above).
+# Must come first: everything after `aiup --blood` is the port's own argv.
+if [[ "${1:-}" == "--blood" ]]; then
+  shift
+  blood_channel "$@"
+  exit $?
+fi
 
 # Parse Arguments
 while [[ $# -gt 0 ]]; do

@@ -1,0 +1,148 @@
+/// Tests for the pure parsers and helpers in run_core.blood, run_misc.blood,
+/// detect.blood, inventory.blood, and host.blood. These are the parts of the
+/// port that the WebAssembly REPL can actually evaluate: everything that
+/// reaches for std.sys.Process / std.sys.Fs is exercised by `tools/check.mjs`
+/// (types) but not here.
+namespace aiup
+
+// --- strip_v / contains_ci --------------------------------------------------
+
+test "strip_v removes one leading v or V" {
+    assert strip_v("v1.2.3") == "1.2.3"
+    assert strip_v("V1.2.3") == "1.2.3"
+    assert strip_v("1.2.3") == "1.2.3"
+    assert strip_v("vv1.0") == "v1.0"
+    assert strip_v("v") == ""
+}
+
+test "contains_ci is ASCII case-insensitive on both sides" {
+    assert contains_ci("OpenCode Desktop", "opencode")
+    assert contains_ci("OpenCode Desktop", "DESKTOP")
+    assert contains_ci("OpenCode Desktop", "OpenCode")
+    assert !contains_ci("OpenCode Desktop", "zed")
+    assert !contains_ci("", "x")
+}
+
+// --- split_debian_revision --------------------------------------------------
+
+test "split_debian_revision cuts at the first dash" {
+    assert split_debian_revision("1.2.3-1ubuntu1") == "1.2.3"
+    assert split_debian_revision("2.0+dfsg-1") == "2.0+dfsg"
+    assert split_debian_revision("1.2.3") == "1.2.3"
+    assert split_debian_revision("1.0-rc1-2") == "1.0"
+}
+
+// --- dnf_avail_version ------------------------------------------------------
+
+test "dnf_avail_version reads the version column of the matching row" {
+    let out = "Last metadata expiration check: 0:04:12 ago on Tue.\nopencode.x86_64    0.5.2    updates\n"
+    assert dnf_avail_version(out, "opencode") == "0.5.2"
+}
+
+test "dnf_avail_version skips non-matching lines and empty output" {
+    assert dnf_avail_version("nothing here\nnothing there\n", "opencode") == ""
+    assert dnf_avail_version("", "opencode") == ""
+}
+
+test "dnf_avail_version matches a substring of the package column like bash" {
+    let out = "opencode-desktop.x86_64    1.4.0    fedora\n"
+    assert dnf_avail_version(out, "opencode") == "1.4.0"
+}
+
+// --- json fields -------------------------------------------------------------
+
+test "json_string_field reads a top-level string" {
+    let doc = "{\"tag_name\": \"v1.2.3\", \"name\": \"release\"}"
+    assert json_string_field(doc, "tag_name") is .Some("v1.2.3")
+}
+
+test "json_string_field is none for missing or non-string fields" {
+    assert json_string_field("{\"tag_name\": \"v1.2.3\"}", "other") is .None
+    assert json_string_field("{\"n\": 42}", "n") is .None
+    assert json_string_field("not json", "n") is .None
+    assert json_string_field("", "n") is .None
+}
+
+test "json_field walks into an object and json_value_str reads its field" {
+    let doc = "{\"info\": {\"version\": \"2.0.1\", \"name\": \"aider-chat\"}}"
+    match json_field(doc, "info") {
+        .Some(info) => {
+            assert json_value_str(info, "version") is .Some("2.0.1")
+            assert json_value_str(info, "name") is .Some("aider-chat")
+        },
+        .None => assert false,
+    }
+}
+
+// --- parse_winget_list --------------------------------------------------------
+
+test "parse_winget_list finds the installed and available versions" {
+    let hit = parse_winget_list("Name                   Id                         Version   Available  Source\n--------------------------------------------------------------------------------\nGit                    Git.Git                   2.43.0    2.45.0     winget\nNotepad++ (64-bit)     Notepad++.Notepad++       8.6                 winget\n", "Git.Git")
+    assert hit is .Some(("2.43.0", "2.45.0"))
+}
+
+test "parse_winget_list reads a row with no available column value" {
+    let hit = parse_winget_list("Name                   Id                         Version   Available  Source\n--------------------------------------------------------------------------------\nGit                    Git.Git                   2.43.0    2.45.0     winget\nNotepad++ (64-bit)     Notepad++.Notepad++       8.6                 winget\n", "Notepad++.Notepad++")
+    assert hit is .Some(("8.6", ""))
+}
+
+test "parse_winget_list matches the id case-insensitively" {
+    let hit = parse_winget_list("Name                   Id                         Version   Available  Source\n--------------------------------------------------------------------------------\nGit                    Git.Git                   2.43.0    2.45.0     winget\nNotepad++ (64-bit)     Notepad++.Notepad++       8.6                 winget\n", "git.git")
+    assert hit is .Some(("2.43.0", "2.45.0"))
+}
+
+test "parse_winget_list is none when the id is not listed" {
+    assert parse_winget_list("Name                   Id                         Version   Available  Source\n--------------------------------------------------------------------------------\nGit                    Git.Git                   2.43.0    2.45.0     winget\nNotepad++ (64-bit)     Notepad++.Notepad++       8.6                 winget\n", "Microsoft.PowerToys") is .None
+}
+
+test "parse_winget_list is none without a header/separator layout" {
+    assert parse_winget_list("hello world\nGit.Git 2.43.0\n", "Git.Git") is .None
+    let no_version_col = "Name   Id\n---------\nGit    Git.Git\n"
+    assert parse_winget_list(no_version_col, "Git.Git") is .None
+}
+
+test "parse_winget_list treats a trailing source word as not-an-update" {
+    let table = "Name Id             Version Source\n------------------------------\nGit  Git.Git      2.43.0  winget\n"
+    assert parse_winget_list(table, "Git.Git") is .Some(("2.43.0", ""))
+}
+
+// --- find_version -------------------------------------------------------------
+
+test "find_version reads the first dotted digit run" {
+    assert find_version("git version 2.43.0.windows.1") is .Some("2.43.0")
+    assert find_version("v1.2.3") is .Some("1.2.3")
+    assert find_version("version 410") is .None
+    assert find_version("") is .None
+}
+
+// --- first_line / last_meaningful_line -----------------------------------------
+
+test "first_line returns the first line, CR-stripped" {
+    assert first_line("hello world\nsecond line\n") == "hello world"
+    assert first_line("hello world\r\nsecond line") == "hello world"
+    assert first_line("single") == "single"
+}
+
+test "last_meaningful_line returns the last non-empty line" {
+    assert last_meaningful_line("first\nsecond\n\n  \n") == "second"
+    assert last_meaningful_line("only") == "only"
+}
+
+// --- summarize_list_items ------------------------------------------------------
+
+test "summarize_list_items passes empty-ish input through as none" {
+    assert summarize_list_items("", "package") == "none"
+    assert summarize_list_items("none", "package") == "none"
+    assert summarize_list_items("not installed", "tool") == "not installed"
+}
+
+test "summarize_list_items counts multi-item lists" {
+    assert summarize_list_items("a b c", "package") == "3 package(s)"
+    assert summarize_list_items("aider-chat litellm", "tool") == "2 tool(s)"
+}
+
+test "summarize_list_items prints a single tool as its bare name" {
+    assert summarize_list_items("graphifyy@3.4.1", "tool") == "graphifyy"
+    // not a tool noun: counted, matching the Bash original
+    assert summarize_list_items("aider-chat@1.2.3", "package") == "1 package(s)"
+}
