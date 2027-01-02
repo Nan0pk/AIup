@@ -135,8 +135,7 @@ fetches the tip of the branch that carries this port and runs it through the
 ### Windows PowerShell quick start
 
 `aiup`'s Windows launcher (`bin/aiup.ps1`) is a shim over Git Bash, so a
-fresh machine needs both. From the branch install (note: installing from
-`main` gives you the old build without `--blood`):
+fresh machine needs both. `main` ships `--blood` (since PR #20):
 
 ```powershell
 # 1. Execution policy — allow local scripts for your user (once).
@@ -146,23 +145,26 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 winget install Git.Git
 winget install Python.Python.3.12
 
-# 3. Install aiup from the Blood test branch instead of main.
-$env:AIUP_INSTALL_REF = 'arena/a174c329-aiup'
-irm https://raw.githubusercontent.com/Nan0pk/AIup/$env:AIUP_INSTALL_REF/install.ps1 | iex
-# (or cmd /c ... — bin/aiup.cmd always runs PowerShell with -ExecutionPolicy Bypass)
+# 3. Install aiup (from main).
+irm https://raw.githubusercontent.com/Nan0pk/AIup/main/install.ps1 | iex
+# (bin/aiup.cmd always runs PowerShell with -ExecutionPolicy Bypass,
+#  so cmd /c aiup --blood -c works even without changing the policy)
 
 # 4. Install the experimental Blood toolchain for Windows (see below).
 #    Then, in a NEW terminal:
 aiup --blood -c
 ```
 
-The installer writes `$env:USERPROFILE\.local\bin\.aiup-channel` with the
-ref it fetched; `aiup --self-update` on that copy then keeps tracking the
-branch instead of `main`. To go back to the released build:
+To install an unmerged branch build instead of `main` (only works with the
+installers from PR #21 installed or fetched from that branch), set
+`AIUP_INSTALL_REF` first; those installers write
+`$env:USERPROFILE\.local\bin\.aiup-channel` with the ref they fetched, and
+`aiup --self-update` on that copy then keeps tracking the branch instead of
+silently reverting to `main`:
 
 ```powershell
-$env:AIUP_INSTALL_REF = 'main'
-irm https://raw.githubusercontent.com/Nan0pk/AIup/main/install.ps1 | iex
+$env:AIUP_INSTALL_REF = 'arena/a174c329-aiup'
+irm https://raw.githubusercontent.com/Nan0pk/AIup/$env:AIUP_INSTALL_REF/install.ps1 | iex
 ```
 
 On Windows the equivalent `.cmd` shims (`aiup.cmd` / `uai.cmd`) always run
