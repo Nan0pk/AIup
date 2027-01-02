@@ -447,6 +447,8 @@ usage() {
   echo "    aiup -l --json          # Structured JSON inventory for automations"
   echo "    aiup --blood            # EXPERIMENTAL: run the Blood port from the test branch"
   echo "                            # (args after --blood go to the port, e.g. aiup --blood -c)"
+  echo "    aiup --rattle           # EXPERIMENTAL: run the Rattle preview from its test branch"
+  echo "                            # (requires Rattle/Bazel; args after --rattle are forwarded)"
   exit 0
 }
 
@@ -514,11 +516,148 @@ EOF
   return $rc
 }
 
+# Resolve an executable before changing into the fetched snapshot. In
+# particular, keep relative AIUP_RATTLE_BIN/AIUP_RATTLE_BAZEL paths usable.
+rattle_resolve_executable() {
+  local candidate="$1"
+  if [[ "$candidate" != */* ]]; then
+    command -v "$candidate" 2>/dev/null || return 1
+    return 0
+  fi
+  [[ -x "$candidate" ]] || return 1
+  local directory
+  directory="$(cd "$(dirname "$candidate")" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s\n' "$directory" "${candidate##*/}"
+}
+
+# Experimental: run the Rattle preview from a branch of this repository.
+# `aiup --rattle [args...]` must be the first flag. It fetches the selected
+# branch and either runs a prebuilt preview or builds it with Bazel. The
+# default ref is the branch carrying this experiment; main is never changed.
+rattle_channel() {
+  local ref="${AIUP_RATTLE_REF:-arena/f4c3dd01-aiup}"
+  local rattle_bin="${AIUP_RATTLE_BIN:-}"
+  local bazel=""
+  local rattle_root=""
+  local resolved=""
+
+  if [[ -n "$rattle_bin" ]]; then
+    resolved="$(rattle_resolve_executable "$rattle_bin" 2>/dev/null || true)"
+    if [[ -z "$resolved" ]]; then
+      echo "aiup --rattle: AIUP_RATTLE_BIN is not an executable: $rattle_bin" >&2
+      return 127
+    fi
+    rattle_bin="$resolved"
+  else
+    bazel="${AIUP_RATTLE_BAZEL:-}"
+    if [[ -z "$bazel" ]]; then
+      bazel="$(command -v bazel 2>/dev/null || command -v bazelisk 2>/dev/null || true)"
+    fi
+    if [[ -n "$bazel" ]]; then
+      resolved="$(rattle_resolve_executable "$bazel" 2>/dev/null || true)"
+    fi
+    if [[ -z "$resolved" ]]; then
+      cat >&2 <<'EOF'
+aiup --rattle: no Rattle runner was found.
+  Set AIUP_RATTLE_BIN=/path/to/aiup-rattle for a prebuilt preview, or set
+  AIUP_RATTLE_BAZEL=/path/to/bazel and AIUP_RATTLE_ROOT=/path/to/rattle.
+  Bazelisk can be used as the Bazel executable.
+EOF
+      return 127
+    fi
+    bazel="$resolved"
+    rattle_root="${AIUP_RATTLE_ROOT:-}"
+    if [[ -z "$rattle_root" && -n "${HOME:-}" && -d "$HOME/rattle" ]]; then
+      rattle_root="$HOME/rattle"
+    fi
+    if [[ -z "$rattle_root" || ! -d "$rattle_root" ]]; then
+      echo 'aiup --rattle: Rattle source checkout not found; set AIUP_RATTLE_ROOT=/path/to/rattle' >&2
+      return 127
+    fi
+    if ! rattle_root="$(cd "$rattle_root" 2>/dev/null && pwd -P)"; then
+      echo 'aiup --rattle: could not resolve AIUP_RATTLE_ROOT' >&2
+      return 127
+    fi
+  fi
+
+  if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+    echo 'aiup --rattle: curl and tar are required to fetch the branch snapshot' >&2
+    return 127
+  fi
+
+  local tmp
+  tmp="$(mktemp -d 2>/dev/null)" || { echo 'aiup --rattle: could not create a temp dir' >&2; return 1; }
+  local url="https://codeload.github.com/Nan0pk/AIup/tar.gz/refs/heads/${ref}"
+  if ! curl -fSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 180 -o "$tmp/repo.tar.gz" "$url"; then
+    echo "aiup --rattle: could not fetch ${url}" >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  if ! tar -xzf "$tmp/repo.tar.gz" -C "$tmp"; then
+    echo 'aiup --rattle: could not extract the branch snapshot' >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+
+  local snapshot=""
+  local candidate
+  for candidate in "$tmp"/*; do
+    if [[ -d "$candidate/rattle" ]]; then
+      snapshot="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$snapshot" ]]; then
+    echo 'aiup --rattle: the branch snapshot has no rattle/ directory' >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+
+  local rc
+  if [[ -n "$rattle_bin" ]]; then
+    # A prebuilt executable is useful for testing argument forwarding without
+    # a compiler. It must have been built from the selected ref.
+    ( cd "$snapshot/rattle" && "$rattle_bin" "$@" )
+    rc=$?
+    rm -rf "$tmp"
+    return "$rc"
+  fi
+
+  # rattle/MODULE.bazel expects ../../rattle relative to the fetched module.
+  # Provide that path as a symlink to the user's existing Rattle checkout;
+  # no files in the repository or the user's checkout are modified.
+  local rattle_link
+  rattle_link="$(dirname "$snapshot")/rattle"
+  if [[ "$rattle_root" != "$rattle_link" ]]; then
+    if [[ -e "$rattle_link" || -L "$rattle_link" ]]; then
+      echo "aiup --rattle: cannot prepare Rattle module path $rattle_link" >&2
+      rm -rf "$tmp"
+      return 1
+    fi
+    if ! ln -s "$rattle_root" "$rattle_link" 2>/dev/null; then
+      echo 'aiup --rattle: could not link the Rattle source checkout; use AIUP_RATTLE_BIN instead' >&2
+      rm -rf "$tmp"
+      return 1
+    fi
+  fi
+  ( cd "$snapshot/rattle" && "$bazel" run //:aiup -- "$@" )
+  rc=$?
+  rm -rf "$tmp"
+  return "$rc"
+}
+
 # Experimental Blood channel (see the blood_channel definition above).
 # Must come first: everything after `aiup --blood` is the port's own argv.
 if [[ "${1:-}" == "--blood" ]]; then
   shift
   blood_channel "$@"
+  exit $?
+fi
+
+# Experimental Rattle channel. Like --blood, this must be the first flag.
+if [[ "${1:-}" == "--rattle" ]]; then
+  shift
+  rattle_channel "$@"
   exit $?
 fi
 

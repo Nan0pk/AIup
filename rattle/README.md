@@ -58,6 +58,49 @@ JSON was also parsed successfully with Python's JSON parser. These are **not**
 Rattle compiler or proof results. The Rattle/Bazel build and test targets remain
 unrun in this environment because its compiler toolchain is not installed.
 
+## Running with `aiup --rattle`
+
+`bin/aiup` has an experimental channel for testing this branch without
+replacing the installed Bash updater:
+
+```bash
+# Must be the first argument; everything after it is forwarded to the preview.
+aiup --rattle --help
+aiup --rattle --version
+```
+
+The channel fetches `AIUP_RATTLE_REF` on every invocation. It defaults to
+`arena/f4c3dd01-aiup`, the branch carrying this experiment, and never updates
+`main` or `~/.local/bin/aiup`.
+
+There are two ways to execute the fetched preview:
+
+1. **Prebuilt executable:** set `AIUP_RATTLE_BIN=/path/to/aiup-rattle`. The
+   executable must have been built from the selected ref. This is useful for
+   testing argument forwarding without a compiler.
+2. **Build with Bazel:** put `bazel` or `bazelisk` on `PATH`, or set
+   `AIUP_RATTLE_BAZEL=/path/to/bazel`, and set `AIUP_RATTLE_ROOT` to an existing
+   Rattle source checkout. If `AIUP_RATTLE_ROOT` is unset, the channel tries
+   `$HOME/rattle`. It links that checkout into the temporary fetched snapshot;
+   it does not modify either checkout.
+
+For example:
+
+```bash
+AIUP_RATTLE_ROOT="$HOME/rattle" aiup --rattle --help
+AIUP_RATTLE_REF=main AIUP_RATTLE_ROOT="$HOME/rattle" aiup --rattle --version
+```
+
+The channel requires `curl` and `tar` to fetch the branch snapshot. Rattle's
+compiler and Bazel requirements are described above; a missing runner produces
+an actionable error before any fetch.
+
+**The preview is not an operational dry run.** `-c`, inventory, update, and
+cleanup modes currently exit `3` with an explanation because this crate cannot
+start the processes required to inspect or change the host. Use the Bash engine
+for those operations. The channel is an experiment, not a security-audited
+release channel; fetching a branch also means executing code from that branch.
+
 ## Port map
 
 | Area | Status |
