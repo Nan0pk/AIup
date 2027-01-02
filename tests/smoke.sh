@@ -1074,6 +1074,134 @@ CURL
   rm -rf "$nosum_tmp"
 fi
 
+# 12. aiup --blood self-bootstraps Blood on Windows when blood is absent:
+# download -> SHA-256 verify -> extract -> smoke test -> winget for the
+# native toolchain -> run the port. Fully stubbed (no network, no winget).
+blood_boot_root="$(mktemp -d)"
+blood_boot_root="$(cd "$blood_boot_root" && pwd -P)"
+blood_boot_fix="$blood_boot_root/fixture"
+blood_boot_stubs="$blood_boot_root/stubs"
+mkdir -p "$blood_boot_fix" "$blood_boot_stubs"
+"$PY_BIN" - "$blood_boot_fix" <<'PYEOF2'
+import zipfile, hashlib, os, sys
+fix = sys.argv[1]
+stub = "#!/bin/sh\nprintf 'BLOOD-STUB argv=%s cwd=%s\\n' \"$*\" \"$(pwd)\"\n"
+zip_path = os.path.join(fix, "blood-0.0.30-windows-x86_64.zip")
+with zipfile.ZipFile(zip_path, "w") as z:
+    zi = zipfile.ZipInfo("bin/blood.exe")
+    zi.external_attr = 0o755 << 16
+    z.writestr(zi, stub)
+digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
+with open(os.path.join(fix, "SHA256SUMS.txt"), "w") as f:
+    f.write("deadbeef  blood-0.0.30-macos-arm64.tar.gz\n")
+    f.write("%s  blood-0.0.30-windows-x86_64.zip\n" % digest)
+PYEOF2
+"$PY_BIN" - "$blood_boot_fix" <<'PYEOF3'
+import tarfile, io, os, sys
+fix = sys.argv[1]
+def add(t, name, data):
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    t.addfile(info, io.BytesIO(data))
+with tarfile.open(os.path.join(fix, "branch.tar.gz"), "w:gz") as t:
+    add(t, "AIup-fake/blood/package.blood", b'Package { name: "aiup", entry: "aiup.main" }\n')
+    add(t, "AIup-fake/blood/src/main.blood", b"// main\n")
+PYEOF3
+cat >"$blood_boot_stubs/curl" <<'MOCK'
+#!/bin/sh
+url=""; out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift; out="${1:-}";;
+    -*) ;;
+    *) url="$1";;
+  esac
+  shift
+done
+case "$url" in
+  *windows-x86_64.zip) cp "$AIUP_FIXTURE_DIR/blood-0.0.30-windows-x86_64.zip" "$out";;
+  *SHA256SUMS.txt) cp "$AIUP_FIXTURE_DIR/SHA256SUMS.txt" "$out";;
+  *codeload*) cp "$AIUP_FIXTURE_DIR/branch.tar.gz" "$out";;
+  *) exit 22;;
+esac
+MOCK
+chmod +x "$blood_boot_stubs/curl"
+cat >"$blood_boot_stubs/powershell" <<'MOCK'
+#!/bin/sh
+case "$*" in
+  *Expand-Archive*)
+    "$PY_STUB" -c '
+import zipfile, os
+zipfile.ZipFile(os.environ["AIUP_BLOOD_ZIP"]).extractall(os.environ["AIUP_BLOOD_DEST"])
+for root, dirs, files in os.walk(os.environ["AIUP_BLOOD_DEST"]):
+    for f in files:
+        os.chmod(os.path.join(root, f), 0o755)
+';;
+  *) echo "unexpected powershell call: $*" >&2; exit 3;;
+esac
+MOCK
+sed -i "s+\"\$PY_STUB\"+$PY_BIN+" "$blood_boot_stubs/powershell"
+chmod +x "$blood_boot_stubs/powershell"
+cat >"$blood_boot_stubs/winget" <<'MOCK'
+#!/bin/sh
+echo "$*" >> "$AIUP_WINGET_LOG"
+exit 0
+MOCK
+chmod +x "$blood_boot_stubs/winget"
+blood_boot_log="$blood_boot_root/winget.log"
+: >"$blood_boot_log"
+blood_boot_rc=0
+blood_boot_out="$(HOME="$blood_boot_root/home" AIUP_FIXTURE_DIR="$blood_boot_fix" \
+  AIUP_BLOOD_HOME="$blood_boot_root/aiup-home" AIUP_WINGET_LOG="$blood_boot_log" \
+  AIUP_POWERSHELL="$blood_boot_stubs/powershell" \
+  PATH="$blood_boot_stubs:$PATH" \
+  bash -c '
+    set -uo pipefail
+    IS_WINDOWS=1
+    mkdir -p "$HOME"
+    ROOT="'"$ROOT_DIR"'"
+    eval "$(sed -n "/^to_posix_path()/,/^}/p" "$ROOT/bin/aiup")"
+    eval "$(sed -n "/^to_native_path()/,/^}/p" "$ROOT/bin/aiup")"
+    eval "$(sed -n "/^find_powershell()/,/^}/p" "$ROOT/bin/aiup")"
+    eval "$(sed -n "/^blood_sha256_file()/,/^}/p" "$ROOT/bin/aiup")"
+    eval "$(sed -n "/^blood_windows_bootstrap()/,/^}/p" "$ROOT/bin/aiup")"
+    eval "$(sed -n "/^blood_windows_toolchain()/,/^}/p" "$ROOT/bin/aiup")"
+    eval "$(sed -n "/^blood_channel()/,/^}/p" "$ROOT/bin/aiup")"
+    blood_channel -c
+  ' 2>&1)" || blood_boot_rc=$?
+assert_eq "aiup --blood bootstraps and runs the port on Windows" "0" "$blood_boot_rc"
+assert_eq "bootstrap extracts the Windows Blood release" "1" \
+  "$(find "$blood_boot_root/aiup-home/blood-0.0.30/bin" -name 'blood.exe' | wc -l | tr -d ' ')"
+assert_eq "bootstrap smoke-tested and runs blood from the port snapshot" "1" \
+  "$(printf '%s' "$blood_boot_out" | grep -c 'BLOOD-STUB argv=run -- -c' || true)"
+assert_eq "bootstrap provisions the Windows SDK via winget" "1" \
+  "$(grep -c 'BuildTools' "$blood_boot_log" || true)"
+# SHA mismatch for the release zip must abort before extraction.
+blood_boot_bad="$blood_boot_root/bad-home"
+"$PY_BIN" -c '
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+bad = []
+for line in lines:
+    bad.append("0" * 64 + "  blood-0.0.30-windows-x86_64.zip" if "windows-x86_64.zip" in line else line)
+open(sys.argv[1], "w").write("\n".join(bad) + "\n")
+' "$blood_boot_fix/SHA256SUMS.txt"
+blood_boot_bad_rc=0
+blood_boot_bad_out="$(HOME="$blood_boot_root/home" AIUP_FIXTURE_DIR="$blood_boot_fix" \
+  AIUP_BLOOD_HOME="$blood_boot_bad" PATH="$blood_boot_stubs:$PATH" \
+  bash -c '
+    set -uo pipefail
+    IS_WINDOWS=1
+    ROOT="'"$ROOT_DIR"'"
+    eval "$(sed -n "/^blood_sha256_file()/,/^}/p" "$ROOT/bin/aiup")"
+    eval "$(sed -n "/^blood_windows_bootstrap()/,/^}/p" "$ROOT/bin/aiup")"
+    blood_windows_bootstrap
+  ' 2>&1)" || blood_boot_bad_rc=$?
+assert_eq "SHA-256 mismatch aborts the bootstrap" "1" "$blood_boot_bad_rc"
+assert_eq "SHA-256 mismatch leaves no install behind" "0" \
+  "$(find "$blood_boot_bad" 2>/dev/null | wc -l | tr -d ' ')"
+rm -rf "$blood_boot_root"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 if [[ $FAIL -gt 0 && "${GITHUB_ACTIONS:-}" == "true" ]]; then
