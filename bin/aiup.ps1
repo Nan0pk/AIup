@@ -19,6 +19,26 @@ function Get-AiupEngineVersion {
   return [version]$versions[0].Groups[1].Value
 }
 
+function Get-AiupChannelRef {
+  param([string]$InstallDir = $PSScriptRoot)
+
+  # The installers write the ref they fetched into .aiup-channel next to the
+  # installed scripts; anything missing or invalid falls back to main.
+  $marker = if ($InstallDir) { Join-Path $InstallDir '.aiup-channel' } else { '' }
+  $ref = ''
+  try {
+    if (Test-Path -LiteralPath $marker -PathType Leaf) {
+      $ref = ([System.IO.File]::ReadAllText($marker)).Trim()
+    }
+  } catch {
+    $ref = ''
+  }
+  if ($ref -match '^[A-Za-z0-9._/-]+$' -and $ref -notlike '*..*') {
+    return $ref
+  }
+  return 'main'
+}
+
 function Invoke-AiupSelfUpdate {
   param([string]$EnginePath)
 
@@ -41,7 +61,8 @@ function Invoke-AiupSelfUpdate {
     )
     $version = Get-AiupEngineVersion -Path $EnginePath
     $staged = Join-Path $engine.DirectoryName ('.aiup-update.' + [guid]::NewGuid().ToString('N'))
-    $null = Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/Nan0pk/AIup/main/bin/aiup' -UseBasicParsing -TimeoutSec 15 -MaximumRedirection 0 -OutFile $staged
+    $channelRef = Get-AiupChannelRef
+    $null = Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Nan0pk/AIup/$channelRef/bin/aiup" -UseBasicParsing -TimeoutSec 15 -MaximumRedirection 0 -OutFile $staged
 
     $latest = Get-AiupEngineVersion -Path $staged
     if ($latest -gt $version) {

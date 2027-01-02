@@ -130,7 +130,45 @@ These are not aspirations; they happened while porting:
 
 `bin/aiup` carries an experimental canary channel. `aiup --blood [args...]`
 fetches the tip of the branch that carries this port and runs it through the
-`blood` CLI instead of the Bash script:
+`blood` CLI instead of the Bash script.
+
+### Windows PowerShell quick start
+
+`aiup`'s Windows launcher (`bin/aiup.ps1`) is a shim over Git Bash, so a
+fresh machine needs both. From the branch install (note: installing from
+`main` gives you the old build without `--blood`):
+
+```powershell
+# 1. Execution policy — allow local scripts for your user (once).
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+
+# 2. Git for Windows (bash engine) and, optionally, Python 3.
+winget install Git.Git
+winget install Python.Python.3.12
+
+# 3. Install aiup from the Blood test branch instead of main.
+$env:AIUP_INSTALL_REF = 'arena/a174c329-aiup'
+irm https://raw.githubusercontent.com/Nan0pk/AIup/$env:AIUP_INSTALL_REF/install.ps1 | iex
+# (or cmd /c ... — bin/aiup.cmd always runs PowerShell with -ExecutionPolicy Bypass)
+
+# 4. Install the experimental Blood toolchain for Windows (see below).
+#    Then, in a NEW terminal:
+aiup --blood -c
+```
+
+The installer writes `$env:USERPROFILE\.local\bin\.aiup-channel` with the
+ref it fetched; `aiup --self-update` on that copy then keeps tracking the
+branch instead of `main`. To go back to the released build:
+
+```powershell
+$env:AIUP_INSTALL_REF = 'main'
+irm https://raw.githubusercontent.com/Nan0pk/AIup/main/install.ps1 | iex
+```
+
+On Windows the equivalent `.cmd` shims (`aiup.cmd` / `uai.cmd`) always run
+PowerShell with `-ExecutionPolicy Bypass`, so `cmd /c aiup --blood -c` works
+even when the policy forbids scripts.
+
 
 ```console
 $ export PATH="$HOME/.blood/bin:$PATH"   # after installing Blood (see below)

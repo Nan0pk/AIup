@@ -2572,6 +2572,21 @@ sync_git_desktop_repo() {
   fi
 }
 
+# Resolve the channel this installed copy tracks. Installers write the ref
+# they fetched into .aiup-channel next to the engine; anything missing or
+# invalid falls back to main so a hand-copied engine behaves as before.
+aiup_channel_ref() {
+  local marker ref
+  [[ -z "${AIUP_ENGINE_PATH:-}" ]] && { printf 'main'; return 0; }
+  marker="$(dirname "$AIUP_ENGINE_PATH")/.aiup-channel"
+  ref="$(cat "$marker" 2>/dev/null | tr -d '[:space:]')"
+  if [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ && "$ref" != *..* ]]; then
+    printf '%s' "$ref"
+  else
+    printf 'main'
+  fi
+}
+
 find_powershell() {
   local candidate override
   if [[ -n "${AIUP_POWERSHELL:-}" ]]; then
@@ -2602,7 +2617,7 @@ download_aiup_update() {
   local staged="$1" ps native_staged
   if command -v curl &>/dev/null; then
     curl -fSL --progress-bar --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 15 \
-      -o "$staged" 'https://raw.githubusercontent.com/Nan0pk/AIup/main/bin/aiup' 2>&1 | stream_progress 0
+      -o "$staged" "https://raw.githubusercontent.com/Nan0pk/AIup/$(aiup_channel_ref)/bin/aiup" 2>&1 | stream_progress 0
     return "$?"
   fi
 
@@ -2610,7 +2625,7 @@ download_aiup_update() {
   # client. This keeps self-update available when curl or Python is absent.
   ps="$(find_powershell)" || return 1
   native_staged="$(to_native_path "$staged")"
-  AIUP_DOWNLOAD_URL='https://raw.githubusercontent.com/Nan0pk/AIup/main/bin/aiup' \
+  AIUP_DOWNLOAD_URL="https://raw.githubusercontent.com/Nan0pk/AIup/$(aiup_channel_ref)/bin/aiup" \
   AIUP_DOWNLOAD_OUT="$native_staged" \
     "$ps" -NoLogo -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; Invoke-WebRequest -Uri $env:AIUP_DOWNLOAD_URL -UseBasicParsing -TimeoutSec 15 -MaximumRedirection 0 -OutFile $env:AIUP_DOWNLOAD_OUT' \
     2>&1 | stream_progress 0
@@ -2654,7 +2669,7 @@ self_update_aiup() {
 
   start="$(now_ns)"
   log_card_start "AIup self-update" "cli"
-  log_step "Checking the official AIup channel..."
+  log_step "Checking the official AIup channel ($(aiup_channel_ref))..."
   staged="$(mktemp "$source_dir/.aiup-update.XXXXXXXX")" || staged=""
   if [[ -n "$staged" ]] &&
       download_aiup_update "$staged" &&

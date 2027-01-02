@@ -36,7 +36,7 @@ Assert-True 'install.ps1 is ASCII without a BOM for local and piped execution' (
 $parseErrors = $null
 $launcherAst = [System.Management.Automation.Language.Parser]::ParseFile($AiupPs1, [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw ($parseErrors | Out-String) }
-foreach ($name in @('Get-AiupEngineVersion', 'Invoke-AiupSelfUpdate', 'Write-AiupSelfUpdateResult')) {
+foreach ($name in @('Get-AiupEngineVersion', 'Get-AiupChannelRef', 'Invoke-AiupSelfUpdate', 'Write-AiupSelfUpdateResult')) {
   $definition = $launcherAst.Find({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -94,9 +94,27 @@ $fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('aiup-self-update-sm
 [void][System.IO.Directory]::CreateDirectory($fixtureRoot)
 try {
   Test-AiupSelfUpdate -FixtureRoot $fixtureRoot
+
+  $channelFixture = Join-Path $fixtureRoot 'channel'
+  [void][System.IO.Directory]::CreateDirectory($channelFixture)
+  Assert-True 'channel defaults to main without a marker' (
+    (Get-AiupChannelRef -InstallDir $channelFixture) -eq 'main'
+  )
+  [System.IO.File]::WriteAllText((Join-Path $channelFixture '.aiup-channel'), 'arena/a174c329-aiup')
+  Assert-True 'channel marker selects the installed ref' (
+    (Get-AiupChannelRef -InstallDir $channelFixture) -eq 'arena/a174c329-aiup'
+  )
+  [System.IO.File]::WriteAllText((Join-Path $channelFixture '.aiup-channel'), 'not a ref; rm -rf /')
+  Assert-True 'invalid channel marker falls back to main' (
+    (Get-AiupChannelRef -InstallDir $channelFixture) -eq 'main'
+  )
+  [System.IO.File]::WriteAllText((Join-Path $channelFixture '.aiup-channel'), "arena/a174c329-aiup`r`n")
+  Assert-True 'channel marker tolerates trailing newlines' (
+    (Get-AiupChannelRef -InstallDir $channelFixture) -eq 'arena/a174c329-aiup'
+  )
 } finally {
-  foreach ($fixtureFile in (Get-ChildItem -LiteralPath $fixtureRoot -File -Force)) {
-    Remove-Item -LiteralPath $fixtureFile.FullName -Force
+  foreach ($fixtureFile in (Get-ChildItem -LiteralPath $fixtureRoot -Force)) {
+    Remove-Item -LiteralPath $fixtureFile.FullName -Force -Recurse
   }
   Remove-Item -LiteralPath $fixtureRoot
 }
