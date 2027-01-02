@@ -472,7 +472,21 @@ blood_channel() {
     blood_bin="$(command -v blood 2>/dev/null || true)"
   fi
   if [[ -z "$blood_bin" ]]; then
-    cat >&2 <<'EOF'
+    if [[ $IS_WINDOWS -eq 1 ]]; then
+      cat >&2 <<'EOF'
+aiup --blood: the `blood` CLI was not found on PATH.
+  Windows (experimental, see docs/windows-bootstrap.md in anomalyco/blood):
+    # 1. Toolchain: Clang 16+ and lld-link.exe, plus VS Build Tools (C++ workload + Windows SDK)
+    winget install LLVM.LLVM
+    # 2. Install Blood v0.0.30 (per-user, no admin), inspect the script first:
+    irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install-blood.ps1
+    pwsh -File install-blood.ps1 -Version 0.0.30
+    #    (Windows PowerShell 5.1 works too: powershell -File install-blood.ps1 -Version 0.0.30)
+    # 3. Open a NEW terminal so the PATH entry applies.
+  or point aiup at it:  AIUP_BLOOD_BIN="$LOCALAPPDATA/Programs/Blood/bin/blood.exe" aiup --blood
+EOF
+    else
+      cat >&2 <<'EOF'
 aiup --blood: the `blood` CLI was not found on PATH.
   Install it (any one of):
     sh <(curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh)
@@ -480,6 +494,7 @@ aiup --blood: the `blood` CLI was not found on PATH.
   Then either:  export PATH="$HOME/.blood/bin:$PATH"
   or point aiup at it:  AIUP_BLOOD_BIN=/path/to/blood aiup --blood
 EOF
+    fi
     return 127
   fi
   if ! command -v curl >/dev/null 2>&1; then
