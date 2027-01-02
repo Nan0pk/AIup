@@ -459,6 +459,155 @@ require_arg_value() {
   fi
 }
 
+# Windows self-bootstrap for the experimental Blood toolchain used by
+# `aiup --blood`. Everything is installed by aiup itself — the user should
+# not have to provision anything by hand:
+#   1. Blood v0.0.30, per-user, SHA-256-verified against the release
+#      SHA256SUMS.txt (fail-closed), under ~/.local/share/aiup/blood-<ver>.
+#   2. Clang 16+ / lld-link.exe and the VS Build Tools C++ workload (with the
+#      Windows SDK) through winget, if missing — one UAC prompt each, exactly
+#      what docs/windows-bootstrap.md prescribes.
+# Nothing here activates unless the user passes `--blood`.
+blood_sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    return 0
+  fi
+  if command -v certutil >/dev/null 2>&1; then
+    certutil -hashfile "$1" SHA256 2>/dev/null | sed -n '2p' | tr -d ' \r\n' | tr 'A-F' 'a-f'
+    return 0
+  fi
+  local ps
+  ps="$(find_powershell)" || return 1
+  AIUP_HASH_FILE="$(to_native_path "$1")" "$ps" -NoProfile -NonInteractive -Command \
+    '(Get-FileHash -Algorithm SHA256 -LiteralPath $env:AIUP_HASH_FILE).Hash.ToLower()' 2>/dev/null
+}
+
+blood_windows_bootstrap() {
+  # Print an absolute path to a working blood.exe on stdout.
+  local version="0.0.30"
+  local base="https://github.com/anomalyco/blood/releases/download/v${version}"
+  local zip="blood-${version}-windows-x86_64.zip"
+  local dest="${AIUP_BLOOD_HOME:-$HOME/.local/share/aiup}/blood-${version}"
+  local bin="${dest}/bin/blood.exe"
+  if [[ -x "$bin" ]] && "$bin" --version >/dev/null 2>&1; then
+    printf '%s\n' "$bin"
+    return 0
+  fi
+  command -v curl >/dev/null 2>&1 || { echo 'aiup --blood: curl is required to install the Blood toolchain' >&2; return 1; }
+  local tmp
+  tmp="$(mktemp -d)" || return 1
+  echo "aiup --blood: Blood CLI not found — installing Blood v${version} for Windows (per-user, ~117 MB) ..." >&2
+  if ! curl -fSL --retry 2 --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 1800 \
+      -o "$tmp/$zip" "${base}/${zip}"; then
+    echo "aiup --blood: download failed: ${base}/${zip}" >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  if ! curl -fSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 60 \
+      -o "$tmp/SHA256SUMS.txt" "${base}/SHA256SUMS.txt"; then
+    echo 'aiup --blood: could not fetch SHA256SUMS.txt; refusing to install an unverified toolchain' >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  local expected
+  expected="$(awk -v f="$zip" '{ if ($2 == f || $2 == "./" f) { print $1; exit } }' "$tmp/SHA256SUMS.txt" | tr 'A-F' 'a-f')"
+  if [[ -z "$expected" ]]; then
+    echo "aiup --blood: no SHA-256 entry for ${zip} in SHA256SUMS.txt" >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  local actual
+  actual="$(blood_sha256_file "$tmp/$zip")"
+  if [[ -z "$actual" || "$(printf '%s' "$actual" | tr 'A-F' 'a-f')" != "$expected" ]]; then
+    echo "aiup --blood: SHA-256 mismatch for ${zip} (expected ${expected}, got ${actual:-none}); aborting" >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  mkdir -p "$dest" || { rm -rf "$tmp"; return 1; }
+  local ps
+  ps="$(find_powershell)" || ps=""
+  if [[ -n "$ps" ]]; then
+    if ! AIUP_BLOOD_ZIP="$(to_native_path "$tmp/$zip")" AIUP_BLOOD_DEST="$(to_native_path "$dest")" \
+      "$ps" -NoProfile -NonInteractive -Command \
+      '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:AIUP_BLOOD_ZIP -DestinationPath $env:AIUP_BLOOD_DEST -Force' >&2; then
+      echo 'aiup --blood: failed to extract the archive with Expand-Archive' >&2
+      rm -rf "$tmp"
+      return 1
+    fi
+  elif [[ -x /c/Windows/System32/tar.exe ]]; then
+    /c/Windows/System32/tar.exe -xf "$tmp/$zip" -C "$dest" || { rm -rf "$tmp"; return 1; }
+  else
+    echo 'aiup --blood: need PowerShell or bsdtar to extract the archive' >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  rm -rf "$tmp"
+  if [[ ! -x "$bin" ]]; then
+    local found
+    found="$(find "$dest" -maxdepth 3 -iname 'blood.exe' -path '*/bin/*' -print -quit 2>/dev/null || true)"
+    [[ -n "$found" ]] && bin="$found"
+  fi
+  if [[ ! -x "$bin" ]]; then
+    echo 'aiup --blood: extracted the archive but blood.exe was not found inside it' >&2
+    rm -rf "$dest"
+    return 1
+  fi
+  if ! "$bin" --version >/dev/null 2>&1; then
+    echo 'aiup --blood: blood.exe failed its --version smoke test' >&2
+    rm -rf "$dest"
+    return 1
+  fi
+  echo "aiup --blood: Blood v${version} installed at ${dest}" >&2
+  printf '%s\n' "$bin"
+}
+
+blood_windows_toolchain() {
+  # Blood compiles and links natively, so the Windows SDK / MSVC import
+  # libraries and Clang must exist. Provision anything missing through winget
+  # (one UAC prompt each) instead of sending the user hunting for them.
+  local winget
+  winget="$(command -v winget 2>/dev/null || command -v winget.exe 2>/dev/null || true)"
+  local have_clang=0 have_kit=0
+  if command -v clang.exe >/dev/null 2>&1 || command -v clang >/dev/null 2>&1 || \
+     [[ -x "/c/Program Files/LLVM/bin/clang.exe" ]] || \
+     [[ -x "/c/Program Files (Arm)/LLVM/bin/clang.exe" ]] || \
+     compgen -G "/c/Program Files/Microsoft Visual Studio/"*/BuildTools/VC/Tools/Llvm/bin/Hostx64/x64/clang.exe >/dev/null 2>&1; then
+    have_clang=1
+  fi
+  if compgen -G "/c/Program Files (x86)/Windows Kits/10/Lib/"*/ucrt/x64/ucrt.lib >/dev/null 2>&1; then
+    have_kit=1
+  fi
+  if [[ $have_clang -eq 0 ]]; then
+    if [[ -z "$winget" ]]; then
+      echo 'aiup --blood: Clang 16+ (with lld-link.exe) is required and winget was not found.' >&2
+      echo '  Install "LLVM.LLVM" from https://llvm.org or with winget, then re-run aiup --blood.' >&2
+      return 1
+    fi
+    echo 'aiup --blood: installing Clang (LLVM.LLVM) via winget — accept the UAC prompt ...' >&2
+    "$winget" install --id LLVM.LLVM -e --silent --accept-package-agreements --accept-source-agreements >&2 || {
+      echo 'aiup --blood: winget failed to install LLVM.LLVM — see messages above' >&2
+      return 1
+    }
+  fi
+  if [[ $have_kit -eq 0 ]]; then
+    if [[ -z "$winget" ]]; then
+      echo 'aiup --blood: the Windows SDK (UCRT import libraries) is required and winget was not found.' >&2
+      echo '  Install "Visual Studio Build Tools" with the "Desktop development with C++" workload, then re-run aiup --blood.' >&2
+      return 1
+    fi
+    echo 'aiup --blood: installing VS Build Tools (C++ workload + Windows SDK) via winget.' >&2
+    echo 'aiup --blood: this is a multi-GB download and can take a long time; accept the UAC prompt ...' >&2
+    "$winget" install --id Microsoft.VisualStudio.2022.BuildTools -e \
+      --accept-package-agreements --accept-source-agreements \
+      --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart" >&2 || {
+      echo 'aiup --blood: winget failed to install the C++ Build Tools — see messages above' >&2
+      return 1
+    }
+  fi
+  return 0
+}
+
 # Experimental: run the Blood port of aiup from a branch of this repository
 # instead of this script. `aiup --blood [args...]` (must be the first flag)
 # fetches the tip of AIUP_BLOOD_REF (default: the branch that carries the
@@ -471,19 +620,19 @@ blood_channel() {
   if [[ -z "$blood_bin" ]]; then
     blood_bin="$(command -v blood 2>/dev/null || true)"
   fi
+  if [[ -z "$blood_bin" ]] && [[ $IS_WINDOWS -eq 1 ]]; then
+    blood_bin="$(blood_windows_bootstrap)" || blood_bin=""
+    if [[ -n "$blood_bin" ]]; then
+      blood_windows_toolchain || return 1
+    fi
+  fi
   if [[ -z "$blood_bin" ]]; then
     if [[ $IS_WINDOWS -eq 1 ]]; then
       cat >&2 <<'EOF'
-aiup --blood: the `blood` CLI was not found on PATH.
-  Windows (experimental, see docs/windows-bootstrap.md in anomalyco/blood):
-    # 1. Toolchain: Clang 16+ and lld-link.exe, plus VS Build Tools (C++ workload + Windows SDK)
-    winget install LLVM.LLVM
-    # 2. Install Blood v0.0.30 (per-user, no admin), inspect the script first:
-    irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install-blood.ps1
-    pwsh -File install-blood.ps1 -Version 0.0.30
-    #    (Windows PowerShell 5.1 works too: powershell -File install-blood.ps1 -Version 0.0.30)
-    # 3. Open a NEW terminal so the PATH entry applies.
-  or point aiup at it:  AIUP_BLOOD_BIN="$LOCALAPPDATA/Programs/Blood/bin/blood.exe" aiup --blood
+aiup --blood: the `blood` CLI could not be installed automatically.
+  Install it by hand (see docs/windows-bootstrap.md in anomalyco/blood), or point
+  aiup at an existing binary:
+    AIUP_BLOOD_BIN="$LOCALAPPDATA/Programs/Blood/bin/blood.exe" aiup --blood
 EOF
     else
       cat >&2 <<'EOF'
