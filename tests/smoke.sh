@@ -1126,21 +1126,20 @@ case "$url" in
 esac
 MOCK
 chmod +x "$blood_boot_stubs/curl"
-cat >"$blood_boot_stubs/powershell" <<'MOCK'
+cat >"$blood_boot_stubs/powershell" <<MOCK
 #!/bin/sh
-case "$*" in
+case "\$*" in
   *Expand-Archive*)
-    "$PY_STUB" -c '
+    "$PY_BIN" -c '
 import zipfile, os
 zipfile.ZipFile(os.environ["AIUP_BLOOD_ZIP"]).extractall(os.environ["AIUP_BLOOD_DEST"])
 for root, dirs, files in os.walk(os.environ["AIUP_BLOOD_DEST"]):
     for f in files:
         os.chmod(os.path.join(root, f), 0o755)
 ';;
-  *) echo "unexpected powershell call: $*" >&2; exit 3;;
+  *) echo "unexpected powershell call: \$*" >&2; exit 3;;
 esac
 MOCK
-sed -i "s+\"\$PY_STUB\"+$PY_BIN+" "$blood_boot_stubs/powershell"
 chmod +x "$blood_boot_stubs/powershell"
 cat >"$blood_boot_stubs/winget" <<'MOCK'
 #!/bin/sh
