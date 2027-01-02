@@ -1,0 +1,264 @@
+/// The result model, the summary, and the two renderers (text dashboard and
+/// JSON). The Bash original builds JSON by shelling out to Python or jq; the
+/// port derives it from the same structs the text dashboard reads.
+namespace aiup
+
+/// The verdict for one target.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    UpToDate,
+    Updated,
+    Available,
+    Cleaned,
+    Cached,
+    Skipped,
+    Dirty,
+    Failed,
+}
+
+/// One row of the run report. `reason` is omitted from the JSON when empty,
+/// matching the Bash report's conditional `reason` key.
+@derive(Show, std.Json)
+pub struct Result {
+    pub target: str,
+    pub scope: str,
+    pub status: str,
+    pub details: str,
+    pub duration: str,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str>,
+}
+
+/// Builds a result row from a status and its already-rendered label.
+pub fn Result.new(move target: str, move scope: str, status: Status, move details: str, move duration: str) -> Result {
+    Result { target, scope, status: status_label(status), details, duration, reason: .None }
+}
+
+/// Builds a result row that carries a skip or failure reason.
+pub fn Result.with_reason(move r: Result, move reason: str) -> Result {
+    r.reason = .Some(reason)
+    r
+}
+
+/// The reason text, or `""` when the row carries none.
+pub fn Result.reason_text(r: Result) -> str {
+    match r.reason {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+/// The status label used by the dashboard and the JSON report.
+pub fn status_label(status: Status) -> str {
+    match status {
+        Status.UpToDate => "UP TO DATE",
+        Status.Updated => "UPDATED",
+        Status.Available => "UPDATE AVAIL",
+        Status.Cleaned => "CLEANED",
+        Status.Cached => "CACHED",
+        Status.Skipped => "SKIPPED",
+        Status.Dirty => "DIRTY (SKIPPED)",
+        Status.Failed => "FAILED",
+    }
+}
+
+/// The tally line at the foot of the dashboard.
+@derive(Show, std.Json)
+pub struct Counts {
+    pub total: u64,
+    pub up_to_date: u64,
+    pub updated: u64,
+    pub cleaned: u64,
+    pub cached: u64,
+    pub available: u64,
+    pub skipped: u64,
+    pub failed: u64,
+}
+
+/// The whole run, ready for either renderer.
+@derive(Show, std.Json)
+pub struct Summary {
+    pub version: str,
+    pub os: str,
+    pub arch: str,
+    pub pkg_manager: str,
+    pub mode: str,
+    pub counts: Counts,
+    pub results: Vec<Result>,
+}
+
+/// Tallies the rows by status.
+pub fn count(results: Vec<Result>) -> Counts {
+    let c = Counts { total: results.len(), up_to_date: 0, updated: 0, cleaned: 0, cached: 0, available: 0, skipped: 0, failed: 0 }
+    for r in results {
+        match r.status {
+            "UP TO DATE" => c.up_to_date += 1,
+            "UPDATED" => c.updated += 1,
+            "CLEANED" | "DEBLOATED" => c.cleaned += 1,
+            "CACHED" => c.cached += 1,
+            "UPDATE AVAIL" => c.available += 1,
+            "SKIPPED" | "DIRTY (SKIPPED)" => c.skipped += 1,
+            "FAILED" => c.failed += 1,
+            _ => (),
+        }
+    }
+    c
+}
+
+/// The one-line outcome under a status, ported from `summary_outcome`.
+pub fn summary_outcome(status: str, detail: str) -> str {
+    match status {
+        "UPDATED" => {
+            if looks_like_version(detail) {
+                "Updated to $detail"
+            } else {
+                "Update completed"
+            }
+        },
+        "UP TO DATE" => {
+            if looks_like_version(detail) {
+                "Current: $detail"
+            } else if detail.contains("current") {
+                detail.clone()
+            } else {
+                "No change needed"
+            }
+        },
+        "UPDATE AVAIL" => {
+            if looks_like_version(detail) {
+                "Available: $detail"
+            } else {
+                "Update available"
+            }
+        },
+        "FAILED" => "See diagnostic below",
+        "SKIPPED" => "See skip note below",
+        "DIRTY (SKIPPED)" => "See skip note below",
+        "CACHED" => "Cached package ready",
+        "CLEANED" => {
+            if detail.is_empty() {
+                "Cleanup complete"
+            } else {
+                detail.clone()
+            }
+        },
+        _ => detail.clone(),
+    }
+}
+
+priv fn looks_like_version(s: str) -> bool {
+    let t = s.trim()
+    let bare = if t.starts_with("v") || t.starts_with("V") { t[1..].clone() } else { t.clone() }
+    if bare.is_empty() {
+        return false
+    }
+    for c in bare.chars() {
+        if c != '.' && (c < '0' || c > '9') {
+            return false
+        }
+    }
+    true
+}
+
+/// Renders the text summary dashboard.
+pub fn render_dashboard(s: Summary) -> str {
+    let out = ""
+    out.push("+-")
+    out.push("AIUP Sync Summary Dashboard")
+    out.push("-")
+    out.push("+\n")
+    out.push("| Target              | Scope      | Status          | Outcome              | Time  |\n")
+    out.push("+---------------------+------------+-----------------+----------------------+-------+\n")
+    for r in s.results {
+        let outcome = summary_outcome(r.status, r.details)
+        out.push("| ")
+        out.push(pad(r.target, 19))
+        out.push(" | ")
+        out.push(pad(r.scope, 10))
+        out.push(" | ")
+        out.push(pad(r.status, 15))
+        out.push(" | ")
+        out.push(pad(outcome, 20))
+        out.push(" | ")
+        out.push(pad(r.duration, 5))
+        out.push(" |\n")
+    }
+    out.push("+---------------------+------------+-----------------+----------------------+-------+\n")
+    out.push("  Total: ${s.counts.total} items")
+    out.push("  |  ${s.counts.up_to_date} up-to-date")
+    out.push("  |  ${s.counts.updated} updated")
+    if s.counts.cleaned > 0 {
+        out.push("  |  ${s.counts.cleaned} cleaned")
+    }
+    if s.counts.cached > 0 {
+        out.push("  |  ${s.counts.cached} cached")
+    }
+    if s.counts.available > 0 {
+        out.push("  |  ${s.counts.available} available")
+    }
+    if s.counts.skipped > 0 {
+        out.push("  |  ${s.counts.skipped} skipped")
+    }
+    if s.counts.failed > 0 {
+        out.push("  |  ${s.counts.failed} failed")
+    }
+    out.push("\n")
+    out
+}
+
+/// Renders the consolidated skip reasons, or `""` when nothing was skipped.
+pub fn render_skip_reasons(s: Summary) -> str {
+    if s.counts.skipped == 0 {
+        return ""
+    }
+    let out = "Skipped - why, and what to do\n"
+    for r in s.results {
+        if r.status != "SKIPPED" {
+            continue
+        }
+        let reason = Result.reason_text(r)
+        out.push("  - $r.target ($r.scope)\n")
+        out.push("      Why:  ${if reason.is_empty() { "No reason recorded" } else { reason.clone() }}\n")
+        if !r.details.is_empty() && r.details != reason {
+            out.push("      Next: $r.details\n")
+        }
+    }
+    out
+}
+
+/// Renders the consolidated failure reasons, or `""` when nothing failed.
+pub fn render_failure_reasons(s: Summary) -> str {
+    if s.counts.failed == 0 {
+        return ""
+    }
+    let out = "Failed - why, and how to investigate\n"
+    for r in s.results {
+        if r.status != "FAILED" {
+            continue
+        }
+        let reason = Result.reason_text(r)
+        let why = if reason.is_empty() { r.details.clone() } else { reason }
+        out.push("  - $r.target ($r.scope) - $r.details\n")
+        out.push("      Why:  $why\n")
+        out.push("      Next: Retry only this target with aiup -o $r.target.\n")
+    }
+    out
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = char_len(s)
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+priv fn char_len(s: str) -> u64 {
+    let n = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}

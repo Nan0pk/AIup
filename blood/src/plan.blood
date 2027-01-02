@@ -1,0 +1,116 @@
+/// Run planning: the parsed configuration, target selection, and the mode
+/// label the report and the banner use.
+namespace aiup
+
+/// What the invocation asked aiup to do.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Update,
+    Check,
+    Clean,
+    List,
+    SelfUpdate,
+}
+
+/// The `--cli` / `--desktop` / `-C` scope filter.
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    All,
+    Cli,
+    Desktop,
+    Clean,
+}
+
+/// A parsed command line. `parse` fills this in; the rest of the port only
+/// reads it, so tests can build one directly.
+@derive(Show)
+pub struct Config {
+    pub mode: Mode,
+    pub filter: Filter,
+    pub only: Vec<str>,
+    pub skip: Vec<str>,
+    pub jobs: u64,
+    pub json: bool,
+    pub no_clean: bool,
+    pub force_git: bool,
+    pub no_sudo: bool,
+    pub force_preauth: bool,
+    pub help: bool,
+    pub version: bool,
+}
+
+/// The default configuration: update everything, then clean, four workers.
+pub fn Config.default() -> Config {
+    Config {
+        mode: Mode.Update,
+        filter: Filter.All,
+        only: [],
+        skip: [],
+        jobs: 4,
+        json: false,
+        no_clean: false,
+        force_git: false,
+        no_sudo: false,
+        force_preauth: false,
+        help: false,
+        version: false,
+    }
+}
+
+/// Whether `target` runs under `cfg`, ported from aiup's `should_run`.
+pub fn should_run(cfg: Config, target: Target) -> bool {
+    if !Filter.matches(cfg.filter, target.scope) {
+        return false
+    }
+    if cfg.filter == Filter.All && target.scope == Scope.Clean && cfg.no_clean {
+        return false
+    }
+    if cfg.skip.contains(target.id) {
+        return false
+    }
+    if cfg.only.len() > 0 {
+        return cfg.only.contains(target.id)
+    }
+    true
+}
+
+/// Every target that runs under `cfg`, in registry order.
+pub fn selected(cfg: Config, targets: Vec<Target>) -> Vec<Target> {
+    let out = Vec.new<Target>()
+    for target in targets {
+        if should_run(cfg, target) {
+            out.push(target.clone())
+        }
+    }
+    out
+}
+
+/// Whether a scope passes the filter. `Filter.All` passes everything.
+pub fn Filter.matches(f: Filter, scope: Scope) -> bool {
+    match f {
+        Filter.All => true,
+        Filter.Cli => scope == Scope.Cli,
+        Filter.Desktop => scope == Scope.Desktop,
+        Filter.Clean => scope == Scope.Clean,
+    }
+}
+
+/// The mode label used by the banner, the report, and the JSON output.
+pub fn mode_label(cfg: Config) -> str {
+    match cfg.mode {
+        Mode.List => "list",
+        Mode.Check => "check",
+        Mode.Clean => "clean",
+        Mode.SelfUpdate => "self-update",
+        Mode.Update => "update",
+    }
+}
+
+/// Why a dry run cannot exercise `target`, if it cannot.
+pub fn dry_run_skip(cfg: Config, target: Target) -> Option<str> {
+    if cfg.mode != Mode.Check || target.check_mode {
+        .None
+    } else {
+        .Some("$($target.id) ships no non-mutating --check mode, so a dry run cannot verify it without changing your install")
+    }
+}

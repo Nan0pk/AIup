@@ -1,0 +1,655 @@
+/// Version detection, ported from `get_version`, `get_asar_version`,
+/// `get_pip_ai_installed`, and `get_npm_pkg_version`.
+///
+/// The Bash original spawns Python for the hard parts (PE versions, asar
+/// headers, pip metadata); the port does the file formats natively where
+/// they are simple (asar v1 headers) and keeps the package-manager probes
+/// as captured subprocesses. Every probe has a 20-second timeout so a hung
+/// `--version` cannot wedge the inventory — a bound the Bash original does
+/// not have.
+namespace aiup
+
+pub const TRACKED_NPM_PKGS: Vec<str> = [
+    "command-code",
+    "@qwen-code/qwen-code",
+    "cline",
+    "@google/gemini-cli",
+    "@github/copilot",
+    "@openai/codex",
+    "@anthropic-ai/claude-code",
+    "opencode-ai",
+    "@kilocode/cli",
+    "@mariozechner/pi-coding-agent",
+]
+
+pub const TRACKED_PIP_PKGS: Vec<str> = [
+    "graphifyy",
+    "headroom",
+    "honcho-ai",
+    "aider-chat",
+    "open-webui",
+    "llm",
+    "huggingface-hub",
+    "litellm",
+    "browser-use",
+    "mcp",
+    "pydantic-ai",
+    "claude-agent-sdk",
+    "openai-agents",
+    "crewai",
+    "smolagents",
+]
+
+/// The probe timeout, in nanoseconds (20 seconds).
+pub const PROBE_TIMEOUT_NS: u64 = 20_000_000_000
+
+/// Runs `prog` with `args` and captures both streams. Returns `.None` when
+/// the program cannot be spawned at all; a non-zero exit is data, not an
+/// error.
+pub fn probe(prog: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, PROBE_TIMEOUT_NS)
+    let out: Option<std.sys.Output> = try { std.sys.Process.run_status(cmd)? }
+    out
+}
+
+/// The output text with line endings normalized: the first line, CR stripped.
+pub fn first_line(s: str) -> str {
+    let parts: Option<std.text.Pair> = try { s.split_once("\n")? }
+    match parts {
+        .Some(pair) => strip_cr(pair.before),
+        .None => strip_cr(s.clone()),
+    }
+}
+
+priv fn strip_cr(s: str) -> str {
+    let b: [u8] = s
+    if b.len > 0 && b[b.len - 1] == 13u8 {
+        s[0..(b.len - 1)].clone()
+    } else {
+        s
+    }
+}
+
+priv fn first_word(s: str) -> str {
+    let ws = std.text.split_whitespace(s.trim())
+    if ws.len() > 0 { ws[0].clone() } else { "" }
+}
+
+priv fn word_at(s: str, at: u64) -> str {
+    let ws = std.text.split_whitespace(s.trim())
+    if ws.len() > at { ws[at].clone() } else { "" }
+}
+
+/// The first dotted-numeric token in `s` (`v?` prefix excluded), like the
+/// `grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?'` the Bash original pipes through.
+pub fn find_version(s: str) -> Option<str> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            let j = i
+            let end = i
+            while j < n && ((s.byte(j) >= 48u8 && s.byte(j) <= 57u8) || s.byte(j) == 46u8) {
+                if s.byte(j) != 46u8 {
+                    end = j + 1
+                }
+                j += 1
+            }
+            let tok = s[i..end].clone()
+            if tok.contains(".") {
+                return .Some(tok)
+            }
+            i = j + 1
+        } else {
+            i = i + 1
+        }
+    }
+    .None
+}
+
+/// Trimmed whole text.
+pub fn trimmed(s: str) -> str {
+    s.trim()
+}
+
+/// Reads the version out of an Electron `app.asar` v1 header, porting
+/// `get_asar_version` without Python: open the archive, read the 16-byte
+/// preamble, read the header JSON, look up `files["package.json"]`, read
+/// that file, decode its `version`. Bounded reads only; a huge `.asar` is
+/// never slurped.
+pub fn asar_version(path: str) -> str needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try { std.sys.Fs.open_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Read)? }
+    let fd = match opened {
+        .Some(f) => f,
+        .None => return "unknown",
+    }
+    let head: Option<Vec<u8>> = try { std.sys.Fs.read_exact_at(fd, 0, 16)? }
+    let head = match head {
+        .Some(h) => h,
+        .None => {
+            std.sys.Fs.close_quiet(move fd)
+            return "unknown"
+        },
+    }
+    let total_header = std.bytes.load_u32_le(head, 4).to_u64()
+    let base = 8 + total_header
+    let header_len = std.bytes.load_u32_le(head, 12).to_u64()
+    let header: Option<Vec<u8>> = try { std.sys.Fs.read_exact_at(fd, 16, header_len)? }
+    let header = match header {
+        .Some(h) => h,
+        .None => {
+            std.sys.Fs.close_quiet(move fd)
+            return "unknown"
+        },
+    }
+    let version = match asar_package_version(header) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Fs.close_quiet(move fd)
+            return "unknown"
+        },
+    }
+    let offset = version.0
+    let size = version.1
+    let body: Option<Vec<u8>> = try { std.sys.Fs.read_exact_at(fd, base + offset, size)? }
+    std.sys.Fs.close_quiet(move fd)
+    match body {
+        .None => "unknown",
+        .Some(bytes) => {
+            let doc: Option<std.json.Value> = try { std.json.decode_bytes<std.json.Value>(bytes)? }
+            match doc {
+                .None => "unknown",
+                .Some(v) => {
+                    let entry: Option<std.json.Value> = try { std.json.Value.get(v, "version")? }
+                    match entry {
+                        .Some(std.json.Value.Str { value }) => value.clone(),
+                        _ => "unknown",
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Reads `files["package.json"]` out of an asar header, answering
+/// `(offset, size)`. The header stores the offset as a *string*.
+priv fn asar_package_version(header: Vec<u8>) -> Option<(u64, u64)> {
+    let doc: Option<std.json.Value> = try { std.json.decode_bytes<std.json.Value>(header)? }
+    let doc = match doc {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let files: Option<std.json.Value> = try { std.json.Value.get(doc, "files")? }
+    let files = match files {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let entry: Option<std.json.Value> = try { std.json.Value.get(files, "package.json")? }
+    let entry = match entry {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let offset_v: Option<std.json.Value> = try { std.json.Value.get(entry.clone(), "offset")? }
+    let size_v: Option<std.json.Value> = try { std.json.Value.get(entry, "size")? }
+    let offset = asar_offset(offset_v?)?
+    let size = asar_offset(size_v?)?
+    .Some((offset, size))
+}
+
+priv fn asar_offset(v: std.json.Value) -> Option<u64> {
+    match v {
+        std.json.Value.Number { .. } => std.json.Value.as_u64(v),
+        std.json.Value.Str { value } => {
+            let n: Option<u64> = try { std.num.parse_u64(value)? }
+            n
+        },
+        _ => .None,
+    }
+}
+
+/// Reports the detected version of `id`, "not installed" when the tool or
+/// app is absent, or "unknown" when detection fails. This is the port of
+/// `get_version`'s dispatch; every arm degrades to "unknown" rather than
+/// inventing a version.
+pub fn detect(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match id {
+        "agy" | "claude" => cli_first_word(id),
+        "codex" => cli_second_word(id),
+        "opencode" => cli_second_word(id),
+        "mimo" | "kilo" | "goose" => cli_first_line(id),
+        "ollama" | "lms" => cli_dotted_version(id),
+        "hermes" => hermes_version(),
+        "uv-tools" => uv_tools_version(),
+        "pip-ai" => pip_ai_version(),
+        "npm-globals" => npm_globals_version(),
+        "chatgpt" => desktop_appx(id, "OpenAI.ChatGPT"),
+        "claude-desktop" => desktop_appx(id, "Claude"),
+        "codex-desktop" => desktop_appx(id, "OpenAI.Codex"),
+        "copilot" => desktop_appx(id, "Microsoft.Copilot"),
+        "hermes-desktop" => hermes_desktop_version(),
+        "aionui" | "antigravity-desktop" | "zcode" | "opencode-desktop" => desktop_path_version(id),
+        "cowork-os" => git_checkout_version("CoWork-OS"),
+        "orkas" => git_checkout_version("Orkas"),
+        _ => "unknown",
+    }
+}
+
+priv fn which_or_none(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(bin, std.sys.WhichMode.AllowScripts)
+}
+
+priv fn cli_first_word(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match which_or_none(id) {
+        .None => "not installed",
+        .Some(path) => match probe(path, ["--version"]) {
+            .None => "not installed",
+            .Some(out) => {
+                let w = first_word(first_line(out.stdout))
+                if w.is_empty() { "installed" } else { w }
+            },
+        },
+    }
+}
+
+priv fn cli_second_word(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match which_or_none(id) {
+        .None => "not installed",
+        .Some(path) => match probe(path, ["--version"]) {
+            .None => "not installed",
+            .Some(out) => {
+                let line = first_line(out.stdout)
+                let w = word_at(line, 1)
+                if w.is_empty() {
+                    let w0 = first_word(line)
+                    if w0.is_empty() { "installed" } else { w0 }
+                } else {
+                    w
+                }
+            },
+        },
+    }
+}
+
+priv fn cli_first_line(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match which_or_none(id) {
+        .None => "not installed",
+        .Some(path) => match probe(path, ["--version"]) {
+            .None => "not installed",
+            .Some(out) => {
+                let line = first_line(out.stdout).trim()
+                if line.is_empty() { "installed" } else { line }
+            },
+        },
+    }
+}
+
+priv fn cli_dotted_version(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match which_or_none(id) {
+        .None => "not installed",
+        .Some(path) => match probe(path, ["--version"]) {
+            .None => "not installed",
+            .Some(out) => match find_version(out.stdout) {
+                .Some(v) => v,
+                .None => "installed",
+            },
+        },
+    }
+}
+
+priv fn hermes_version() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows {
+        match windows_package_version("Hermes") {
+            .Some(v) => return v,
+            .None => (),
+        }
+    }
+    match which_or_none("hermes") {
+        .None => "not installed",
+        .Some(path) => match probe(path, ["--version"]) {
+            .None => "not installed",
+            .Some(out) => match find_version(out.stdout) {
+                .Some(v) => v,
+                .None => "installed",
+            },
+        },
+    }
+}
+
+priv fn hermes_desktop_version() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows {
+        match windows_package_version("Hermes") {
+            .Some(v) => return v,
+            .None => (),
+        }
+    }
+    match which_or_none("hermes") {
+        .Some(_) => "Available",
+        .None => "not installed",
+    }
+}
+
+/// The version of a Windows package whose name matches `name`, or `.None`.
+priv fn windows_package_version(name: str) -> Option<str> needs { std.sys.Process } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    let script = "(Get-AppxPackage | Where-Object { $$_.Name -match '$name' } | Select-Object -First 1).Version"
+    match probe("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]) {
+        .None => .None,
+        .Some(out) => {
+            let v = out.stdout.trim()
+            if v.is_empty() { .None } else { .Some(v) }
+        },
+    }
+}
+
+priv fn uv_tools_version() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match which_or_none("uv") {
+        .None => "not installed",
+        .Some(path) => match probe(path, ["tool", "list"]) {
+            .None => "not installed",
+            .Some(out) => {
+                let listing = uv_tool_listing(out.stdout)
+                if listing.is_empty() { "none" } else { listing }
+            },
+        },
+    }
+}
+
+/// `uv tool list` prints `<name> v<version>`; the inventory prints
+/// `<name>@<version>` space-separated.
+priv fn uv_tool_listing(text: str) -> str {
+    let names = Vec.new<str>()
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() >= 2 {
+            let name = words[0].clone()
+            let ver = strip_v_prefix(words[1].clone())
+            if looks_like_dotted(ver) {
+                names.push("$name@$ver")
+            }
+        }
+    }
+    std.text.join(names, " ")
+}
+
+priv fn strip_v_prefix(s: str) -> str {
+    if s.starts_with("v") {
+        s[1..].clone()
+    } else {
+        s
+    }
+}
+
+priv fn looks_like_dotted(s: str) -> bool {
+    find_version(s).is_some()
+}
+
+priv fn pip_ai_version() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match python_pip() {
+        .None => "not installed",
+        .Some(path) => {
+            let script = "import importlib.metadata as m, sys\nfor pkg in sys.argv[1:]:\n    try: print(f'{pkg} {m.version(pkg)}')\n    except m.PackageNotFoundError: pass"
+            let args = Vec.new<str>()
+            args.push("-c")
+            args.push(script)
+            for pkg in TRACKED_PIP_PKGS {
+                args.push(pkg.clone())
+            }
+            match probe(path, args) {
+                .None => "not installed",
+                .Some(out) => {
+                    let names = pip_listing(out.stdout)
+                    if names.is_empty() { "none" } else { names }
+                },
+            }
+        },
+    }
+}
+
+/// Finds a Python 3 that can import `importlib.metadata`.
+priv fn python_pip() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for candidate in ["python3", "python"] {
+        match which_or_none(candidate) {
+            .None => (),
+            .Some(path) => {
+                match probe(path, ["-c", "import importlib.metadata"]) {
+                    .Some(out) => {
+                        if exit_zero(out.status) {
+                            return .Some(path)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn pip_listing(text: str) -> str {
+    let names = Vec.new<str>()
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() >= 2 {
+            names.push("${words[0]}@${words[1]}")
+        }
+    }
+    std.text.join(names, " ")
+}
+
+priv fn npm_globals_version() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match which_or_none("npm") {
+        .None => "not installed",
+        .Some(npm) => {
+            let root = match probe(npm, ["root", "-g"]) {
+                .Some(out) => out.stdout.trim(),
+                .None => return "not installed",
+            }
+            if root.is_empty() {
+                return "not installed"
+            }
+            let names = Vec.new<str>()
+            for pkg in TRACKED_NPM_PKGS {
+                let manifest = "$root/$pkg/package.json"
+                match read_pkg_version(manifest) {
+                    .Some(v) => names.push("$pkg@$v"),
+                    .None => (),
+                }
+            }
+            if names.is_empty() { "none" } else { std.text.join(names, " ") }
+        },
+    }
+}
+
+/// The `version` field of a package.json, or `.None` when unreadable.
+priv fn read_pkg_version(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let text = match text {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let doc: Option<std.json.Value> = try { std.json.decode<std.json.Value>(text)? }
+    let doc = match doc {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let entry: Option<std.json.Value> = try { std.json.Value.get(doc, "version")? }
+    match entry {
+        .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// Windows: the AppX/MSIX package version for `id`, falling back to the
+/// winget manifest query on Linux/macOS for the same id.
+priv fn desktop_appx(id: str, appx_name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows {
+        match windows_package_version(appx_name) {
+            .Some(v) => return v,
+            .None => (),
+        }
+        return desktop_path_version(id)
+    }
+    desktop_path_version(id)
+}
+
+/// Version from an AppX package or an asar/plist path, by id.
+priv fn desktop_path_version(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let localappdata = env_str("LOCALAPPDATA") ?? ""
+    let programfiles = env_str("PROGRAMFILES") ?? env_str("ProgramFiles") ?? "C:\\Program Files"
+    let home = env_str("HOME") ?? ""
+    let candidates = desktop_asar_candidates(id, localappdata, programfiles, home)
+    for asar in candidates {
+        if is_file(asar) {
+            return asar_version(asar)
+        }
+    }
+    if std.os.target() is .MacOs {
+        let app = match id {
+            "aionui" => "AionUi",
+            "antigravity-desktop" => "Antigravity",
+            "zcode" => "ZCode",
+            "opencode-desktop" => "OpenCode",
+            _ => "",
+        }
+        if !app.is_empty() {
+            let plist = "/Applications/$app.app/Contents/Info.plist"
+            match probe("defaults", ["read", plist, "CFBundleShortVersionString"]) {
+                .Some(out) => {
+                    let v = out.stdout.trim()
+                    if !v.is_empty() {
+                        return v
+                    }
+                    return "installed"
+                },
+                .None => (),
+            }
+        }
+    }
+    if std.os.target() is .Linux {
+        let pkg = match id {
+            "chatgpt" => "chatgpt",
+            "aionui" => "aionui",
+            "antigravity-desktop" => "antigravity",
+            "zcode" => "zcode",
+            "claude-desktop" => "claude-desktop",
+            "codex-desktop" => "codex-desktop",
+            "opencode-desktop" => "opencode",
+            _ => "",
+        }
+        if !pkg.is_empty() {
+            match probe("dpkg-query", ["-W", "-f=$${Version}", pkg]) {
+                .Some(out) => {
+                    let v = out.stdout.trim()
+                    if !v.is_empty() && !out.stdout.contains("not installed") {
+                        return v
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    "not installed"
+}
+
+/// The asar candidate paths for a desktop id, most specific first.
+priv fn desktop_asar_candidates(id: str, localappdata: str, programfiles: str, home: str) -> Vec<str> {
+    match id {
+        "opencode-desktop" => [
+            "$localappdata/Programs/OpenCode/resources/app.asar",
+            "$programfiles/OpenCode/resources/app.asar",
+            "$home/.local/opt/OpenCode/resources/app.asar",
+            "/opt/OpenCode/resources/app.asar",
+        ],
+        "aionui" => [
+            "$localappdata/Programs/AionUi/resources/app.asar",
+            "$programfiles/AionUi/resources/app.asar",
+            "$home/.local/opt/AionUi/resources/app.asar",
+            "/opt/AionUi/resources/app.asar",
+            "/Applications/AionUi.app/Contents/Resources/app.asar",
+        ],
+        "antigravity-desktop" => [
+            "$localappdata/Programs/Antigravity/resources/app.asar",
+            "$localappdata/antigravity/resources/app.asar",
+            "$programfiles/Antigravity/resources/app.asar",
+            "$home/.local/share/antigravity/resources/app.asar",
+            "/usr/share/antigravity/resources/app.asar",
+            "/opt/Antigravity/resources/app.asar",
+            "/Applications/Antigravity.app/Contents/Resources/app.asar",
+        ],
+        "zcode" => [
+            "$programfiles/ZCode/resources/app.asar",
+            "$localappdata/Programs/ZCode/resources/app.asar",
+            "$home/.local/opt/ZCode/resources/app.asar",
+            "/opt/ZCode/resources/app.asar",
+            "/Applications/ZCode.app/Contents/Resources/app.asar",
+        ],
+        "claude-desktop" => [
+            "/opt/Claude/resources/app.asar",
+            "/usr/lib/claude-desktop/resources/app.asar",
+            "$home/.local/opt/Claude/resources/app.asar",
+        ],
+        "codex-desktop" => [
+            "/opt/Codex/resources/app.asar",
+            "$home/.local/opt/Codex/resources/app.asar",
+        ],
+        _ => [],
+    }
+}
+
+/// Version of a git-checkout-style app at `~/<dir>`, or "not found".
+priv fn git_checkout_version(dir_name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = match env_str("HOME") {
+        .Some(h) => h,
+        .None => return "not found",
+    }
+    let checkout = "$home/$dir_name"
+    if !is_dir("$checkout/.git") {
+        return "not found"
+    }
+    let hash = match probe("git", ["-C", checkout.clone(), "rev-parse", "--short", "HEAD"]) {
+        .Some(out) => out.stdout.trim(),
+        .None => "git",
+    }
+    let pkg_version = match read_pkg_version("$checkout/package.json") {
+        .Some(v) => v,
+        .None => "dev",
+    }
+    "v$pkg_version ($hash)"
+}
+
+
+/// The display name of an exit status that indicates success.
+pub fn exit_zero(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// The exit code of a status, or `255` when there is none.
+pub fn exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { .. } => 128u8,
+        std.sys.Exit.Unknown => 255u8,
+    }
+}
+
+/// The last line of text that is not empty, like `last_meaningful_line`.
+pub fn last_meaningful_line(text: str) -> str {
+    let found = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            found = t.clone()
+        }
+    }
+    found
+}

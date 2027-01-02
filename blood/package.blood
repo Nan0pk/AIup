@@ -1,0 +1,4 @@
+Package {
+    name: "aiup"
+    entry: "aiup.main"
+}

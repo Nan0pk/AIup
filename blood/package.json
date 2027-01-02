@@ -1,0 +1,8 @@
+{
+  "name": "aiup-blood-tools",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@sigmasd/blood-wasm": "0.0.30"
+  }
+}

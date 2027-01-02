@@ -1,0 +1,97 @@
+/// Version parsing and comparison, ported from aiup's `is_version_gt`.
+///
+/// The Bash original shells out to Python when it is present and otherwise
+/// compares digit runs by hand. This port keeps the same ordering rules —
+/// numeric components first, then stable over prerelease, then the prerelease
+/// tag as text — with no interpreter dependency at all.
+namespace aiup
+
+/// A parsed version: every digit run of the main part, the prerelease tag
+/// after the first `-`, and whether the version is stable.
+@derive(Eq, Show)
+pub struct Version {
+    parts: Vec<u64>,
+    pre: str,
+    stable: bool,
+}
+
+/// Parses `text` the way aiup compares versions: trims whitespace, drops one
+/// leading `v`/`V`, splits the prerelease at the first `-`, and reads every
+/// digit run of the main part as a component.
+pub fn Version.parse(text: str) -> Version {
+    let bare = strip_leading_v(text.trim())
+    let split: Option<u64> = try { bare.find("-")? }
+    let main = match split {
+        .Some(at) => bare[0..at].clone(),
+        .None => bare.clone(),
+    }
+    let pre = match split {
+        .Some(at) => bare[at + 1..].clone(),
+        .None => "",
+    }
+    Version {
+        parts: digit_runs(main),
+        pre,
+        stable: pre.is_empty(),
+    }
+}
+
+/// Orders two versions: components left to right (missing parts are zero),
+/// then stable above prerelease, then the prerelease tag as text.
+pub fn compare(a: Version, b: Version) -> Ordering {
+    let width = std.num.max(a.parts.len(), b.parts.len())
+    for i in 0..width {
+        let x = part_at(a.parts, i)
+        let y = part_at(b.parts, i)
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+    }
+    if a.stable != b.stable {
+        return if a.stable { .Greater } else { .Less }
+    }
+    if a.pre == b.pre {
+        .Equal
+    } else if a.pre > b.pre {
+        .Greater
+    } else {
+        .Less
+    }
+}
+
+/// Whether `candidate` is newer than `current`.
+pub fn is_version_gt(candidate: str, current: str) -> bool {
+    compare(Version.parse(candidate), Version.parse(current)) is .Greater
+}
+
+priv fn strip_leading_v(s: str) -> str {
+    if s.starts_with("v") || s.starts_with("V") {
+        s[1..].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn part_at(parts: Vec<u64>, at: u64) -> u64 {
+    parts.get_cloned(at) ?? 0
+}
+
+priv fn digit_runs(s: str) -> Vec<u64> {
+    let runs = Vec.new<u64>()
+    let current = ""
+    for c in s.chars() {
+        if c >= '0' && c <= '9' {
+            std.text.push_char(mut current, c)
+        } else if !current.is_empty() {
+            runs.push(std.num.parse_u64(current.clone()) ?? 0)
+            current = ""
+        }
+    }
+    if !current.is_empty() {
+        runs.push(std.num.parse_u64(current) ?? 0)
+    }
+    runs
+}

@@ -1,0 +1,56 @@
+/// The host services every other host module shares. Kept tiny and separate
+/// so the environment helpers have exactly one home.
+namespace aiup
+
+/// Reads an environment variable; `.None` when unset.
+pub fn env_str(name: str) -> Option<str> needs { std.sys.Env } {
+    let v: Option<str> = try { std.os.env(name)? }
+    v
+}
+
+/// Reads an environment variable, falling back to `default` when unset.
+pub fn env_or(name: str, default: str) -> str needs { std.sys.Env } {
+    env_str(name) ?? default
+}
+
+/// Whether `path` exists and is a regular file.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match lstat_kind(path) {
+        .Some(kind) => kind is std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+/// Whether `path` exists and is a directory.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match lstat_kind(path) {
+        .Some(kind) => kind is std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+/// The kind of the entry at `path`, or `.None` when it cannot be stated.
+pub fn lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { std.sys.Fs.lstat(path)? }
+    match st {
+        .Some(s) => .Some(s.kind),
+        .None => .None,
+    }
+}
+
+/// Joins two path segments with the platform separator.
+pub fn join_path(a: str, b: str) -> str {
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    if a.ends_with("/") || a.ends_with("\\") {
+        "$a$b"
+    } else {
+        "$a$sep$b"
+    }
+}
+
+/// Normalizes a path for prefix comparison: lowercase, forward slashes.
+/// This is what lets the Hermes "is this process ours" check be a plain
+/// string comparison instead of a backslash glob.
+pub fn path_norm(p: str) -> str {
+    std.text.ascii_lower_str(std.text.replace(p, "\\", "/"))
+}

@@ -1,0 +1,341 @@
+/// aiup, in Blood. Ported from the top-level flow of `bin/aiup`: parse the
+/// command line, plan the run over the registry, drive one engine per target,
+/// and render the report (text dashboard or JSON).
+///
+/// Faithful to the Bash control flow except where noted:
+///   * the bounded worker pool for self-updaters is gone; targets run in
+///     registry order (documented in blood/README.md),
+///   * unported engines (flatpak, brew, gh-copilot, the OpenCode release
+///     manifest, the `clean-*` section) report SKIPPED with an explicit
+///     reason instead of being silently dropped,
+///   * everything else — registry, planning, report, JSON output — is the
+///     same behavior as the Bash original.
+namespace aiup
+
+pub const AIUP_VERSION: str = "1.3.4"
+
+/// Prints text to stdout, tolerating a closed pipe (e.g. `| head`).
+priv fn emit_stdout(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    let _ = try { std.sys.Stdio.write_out_or_broken_pipe(bytes)? } catch { _ => false }
+}
+
+/// The OS label the report and inventory emit.
+priv fn os_label() -> str {
+    match std.os.target() {
+        std.os.Os.Windows => "Windows",
+        std.os.Os.MacOs => "Darwin",
+        std.os.Os.Linux => "Linux",
+        _ => "wasm",
+    }
+}
+
+/// The machine architecture (`uname -m`); "unknown" off the happy path.
+priv fn arch_label() -> str needs { std.sys.Process } {
+    match probe("uname", ["-m"]) {
+        .Some(out) if exit_zero(out.status) => {
+            let arch = out.stdout.trim()
+            if arch.is_empty() { "unknown" } else { arch.clone() }
+        },
+        _ => "unknown",
+    }
+}
+
+/// The package-manager label, `"unknown"` when detection comes up empty.
+priv fn pkg_manager_label() -> str needs { std.sys.Env, std.sys.Fs } {
+    let pm = detect_pkg_manager()
+    if pm.is_empty() { "unknown" } else { pm.clone() }
+}
+
+/// The SKIPPED row for an engine that has not been ported yet.
+priv fn not_ported(id: str, scope: str, tool: str, timer: std.time.Timer) -> Result needs { std.sys.Clock } {
+    let dur = duration_text(timer)
+    Result.with_reason(
+        Result.new(id.clone(), scope.clone(), Status.Skipped, "not yet ported to Blood", move dur),
+        "the $tool engine has not been ported yet; see blood/README.md (Port map) for the status")
+}
+
+/// The SKIPPED row for a target whose update is owned elsewhere (Store,
+/// in-app updater, winget-less package) on hosts where nothing here can move it.
+priv fn self_managed(target: Target, timer: std.time.Timer, note: str) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let id = target.id.clone()
+    let scope = scope_of(target)
+    let dur = duration_text(timer)
+    Result.with_reason(
+        Result.new(id.clone(), scope, Status.Skipped, "v${strip_v(detect(id.clone()))} (self-managed)", move dur),
+        note.clone())
+}
+
+/// Windows: drive winget; when winget has no manifest for this copy, fall
+/// back to `note` as a skip. Elsewhere: report the owner, no mutation.
+priv fn winget_or_skip(cfg: Config, target: Target, winget_id: str, note: str, timer: std.time.Timer) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let id = target.id.clone()
+    let scope = scope_of(target)
+    let curr_v = detect(id.clone())
+    if std.os.target() is .Windows {
+        match run_winget_app(cfg, id.clone(), target.title.clone(), scope.clone(), winget_id, curr_v, timer) {
+            .Some(r) => return r,
+            .None => (),
+        }
+    }
+    let dur = duration_text(timer)
+    Result.with_reason(
+        Result.new(id, scope, Status.Skipped, "v${strip_v(curr_v)} (self-managed)", move dur),
+        note.clone())
+}
+
+/// The shape every "winget on Windows, else system repo or GitHub check"
+/// target takes (ollama, aionui, zcode).
+priv fn winget_linux_github(cfg: Config, target: Target, winget_id: str, linux_pkgs: Vec<str>, github_repo: str, timer: std.time.Timer) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let id = target.id.clone()
+    let scope = scope_of(target)
+    let curr_v = detect(id.clone())
+    if std.os.target() is .Windows {
+        match run_winget_app(cfg, id.clone(), target.title.clone(), scope.clone(), winget_id, curr_v.clone(), timer) {
+            .Some(r) => return r,
+            .None => (), // fall through to the GitHub check, as the Bash original does
+        }
+    }
+    match get_linux_pkg_version(linux_pkgs) {
+        .Some(pair) => {
+            let (pkg, ver) = pair
+            return run_linux_pkg_upgrade(cfg, id, pkg, ver, timer, scope)
+        },
+        .None => (),
+    }
+    check_github_release_status(cfg, id, scope, github_repo, curr_v, timer)
+}
+
+/// Windows: winget, then the Linux repo manager, then a skip with `note`
+/// (no GitHub fallback — this copy is not GitHub-managed).
+priv fn winget_linux_skip(cfg: Config, target: Target, winget_id: str, linux_pkgs: Vec<str>, note: str, timer: std.time.Timer) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let id = target.id.clone()
+    let scope = scope_of(target)
+    let curr_v = detect(id.clone())
+    if std.os.target() is .Windows {
+        match run_winget_app(cfg, id.clone(), target.title.clone(), scope.clone(), winget_id, curr_v.clone(), timer) {
+            .Some(r) => return r,
+            .None => (),
+        }
+    }
+    match get_linux_pkg_version(linux_pkgs) {
+        .Some(pair) => {
+            let (pkg, ver) = pair
+            return run_linux_pkg_upgrade(cfg, id, pkg, ver, timer, scope)
+        },
+        .None => (),
+    }
+    let dur = duration_text(timer)
+    Result.with_reason(
+        Result.new(id, scope, Status.Skipped, "v${strip_v(curr_v)} (self-managed)", move dur),
+        note.clone())
+}
+
+/// Dispatches one target to its engine, or reports why it cannot run.
+priv fn dispatch(cfg: Config, target: Target, timer: std.time.Timer) -> Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let scope = scope_of(target)
+    let id = target.id.clone()
+    match id {
+        "agy" | "claude" | "codex" | "opencode" | "mimo" | "kilo" | "goose" => run_self_updater(cfg, target),
+        "hermes" => run_hermes(cfg, target),
+        "uv-tools" => run_uv_tools(cfg, target),
+        "pip-ai" => run_pip_ai(cfg, target),
+        "npm-globals" => run_npm_globals(cfg, target),
+        "ollama" => winget_linux_github(cfg, target, "Ollama.Ollama", ["ollama"], "ollama/ollama", timer),
+        "lms" => self_managed(target, timer, "LM Studio is not managed by a system package manager here; use its in-app updater"),
+        "chatgpt" => {
+            if std.os.target() is .Windows {
+                winget_or_skip(cfg, target, "OpenAI.ChatGPT", "ChatGPT here is a Microsoft Store (MSIX) package with no winget manifest, so the Store owns its updates", timer)
+            } else {
+                not_ported(id, scope, "flatpak/rpm/deb install engine", timer)
+            }
+        },
+        "opencode-desktop" => {
+            if std.os.target() is .Windows {
+                let curr_v = detect(id.clone())
+                match run_winget_app(cfg, id.clone(), target.title.clone(), scope.clone(), "Anomaly.OpenCode.Desktop", curr_v, timer) {
+                    .Some(r) => r,
+                    .None => not_ported(id, scope, "OpenCode release-manifest engine (latest.yml + SHA-512)", timer),
+                }
+            } else {
+                not_ported(id, scope, "OpenCode rpm/deb/AppImage engine", timer)
+            }
+        },
+        "aionui" => winget_linux_github(cfg, target, "iOfficeAI.AionUi", ["aionui", "AionUi"], "iOfficeAI/AionUi", timer),
+        "antigravity-desktop" => winget_linux_skip(cfg, target, "Google.Antigravity", ["antigravity"], "the Antigravity IDE shell auto-updates itself; only its 'agy' CLI engine is updated by aiup", timer),
+        "zcode" => winget_linux_github(cfg, target, "ZhipuAI.ZCode", ["zcode", "ZCode"], "zai-org/ZCode", timer),
+        "copilot" => {
+            if std.os.target() is .Windows {
+                let curr_v = detect(id.clone())
+                match run_winget_app(cfg, id.clone(), target.title.clone(), scope.clone(), "Microsoft.365Copilot", curr_v.clone(), timer) {
+                    .Some(r) => r,
+                    .None => match run_winget_app(cfg, id.clone(), target.title.clone(), scope.clone(), "Microsoft.Copilot", curr_v, timer) {
+                        .Some(r) => r,
+                        .None => self_managed(target, timer, "Microsoft Copilot is delivered as a Store/MSIX package with no winget manifest, so the Microsoft Store owns its updates"),
+                    },
+                }
+            } else {
+                not_ported(id, scope, "gh-copilot extension engine", timer)
+            }
+        },
+        "claude-desktop" => winget_linux_skip(cfg, target, "Anthropic.Claude", ["claude-desktop"], "Claude Desktop is not installed through a supported system package manager here; its in-app updater owns it", timer),
+        "codex-desktop" => {
+            // The Bash original never tries winget here: Codex Desktop ships
+            // as a Store/MSIX app with no manifest.
+            if std.os.target() is .Windows {
+                self_managed(target, timer, "Codex Desktop ships as a Store/MSIX app that auto-updates itself; winget has no manifest for it")
+            } else {
+                match get_linux_pkg_version(["codex-desktop"]) {
+                    .Some(pair) => {
+                        let (pkg, ver) = pair
+                        run_linux_pkg_upgrade(cfg, id, pkg, ver, timer, scope)
+                    },
+                    .None => self_managed(target, timer, "Codex Desktop is not installed through a supported package channel here; it auto-updates itself"),
+                }
+            }
+        },
+        "cowork-os" => {
+            let home = env_or("HOME", "")
+            match sync_git_desktop_repo(cfg, id, target.title.clone(), join_path(home, "CoWork-OS"), "npm install --silent && npm run build", timer) {
+                .Some(r) => r,
+                .None => self_managed(target, timer, "~/CoWork-OS is not a git checkout, so there is nothing to sync"),
+            }
+        },
+        "orkas" => {
+            let home = env_or("HOME", "")
+            match sync_git_desktop_repo(cfg, id, target.title.clone(), join_path(home, "Orkas"), "npm install --silent", timer) {
+                .Some(r) => r,
+                .None => self_managed(target, timer, "~/Orkas is not a git checkout, so there is nothing to sync"),
+            }
+        },
+        "hermes-desktop" => {
+            let dur = duration_text(timer)
+            if std.os.target() is .Windows {
+                let curr_v = detect(id.clone())
+                Result.with_reason(
+                    Result.new(id, scope, Status.Skipped, "MSIX v${strip_v(curr_v)} (Store/AppInstaller)", move dur),
+                    hermes_update_owner_note(HermesInstallKind.Msix))
+            } else {
+                Result.with_reason(
+                    Result.new(id, scope, Status.Skipped, "Bundled with 'hermes' core", move dur),
+                    "the desktop UI is built from the hermes-agent checkout, so the 'hermes' CLI step above rebuilds it; it has no separate updater")
+            }
+        },
+        "clean-uv" => not_ported(id, scope, "uv cache engine (SECTION 3)", timer),
+        "clean-npm" => not_ported(id, scope, "npm cache engine (SECTION 3)", timer),
+        "clean-pip" => not_ported(id, scope, "pip cache engine (SECTION 3)", timer),
+        "clean-installers" => not_ported(id, scope, "installer cache engine (SECTION 3)", timer),
+        "clean-git" => not_ported(id, scope, "git gc engine (SECTION 3)", timer),
+        "clean-electron" => not_ported(id, scope, "electron cache engine (SECTION 3)", timer),
+        "clean-dnf" => not_ported(id, scope, "system package cache engine (SECTION 3)", timer),
+        "clean-dumps" => not_ported(id, scope, "crash dump engine (SECTION 3)", timer),
+        _ => not_ported(id, scope, "unknown-target", timer),
+    }
+}
+
+/// Builds the inventory for `--list`.
+priv fn build_inventory(version: str, os_name: str, arch: str, pkg_mgr: str) -> Inventory needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cli = CliHarnesses {
+        agy: detect("agy"),
+        claude: detect("claude"),
+        codex: detect("codex"),
+        hermes: detect("hermes"),
+        opencode: detect("opencode"),
+        mimo: detect("mimo"),
+        kilo: detect("kilo"),
+        goose: detect("goose"),
+        uv_tools: summarize_list_items(detect("uv-tools"), "tool"),
+        pip_ai: summarize_list_items(detect("pip-ai"), "package"),
+        npm_globals: summarize_list_items(detect("npm-globals"), "package"),
+        ollama: detect("ollama"),
+        lms: detect("lms"),
+    }
+    let desktop = DesktopApps {
+        chatgpt: detect("chatgpt"),
+        opencode_desktop: detect("opencode-desktop"),
+        aionui: detect("aionui"),
+        antigravity_desktop: detect("antigravity-desktop"),
+        zcode: detect("zcode"),
+        copilot: detect("copilot"),
+        claude_desktop: detect("claude-desktop"),
+        codex_desktop: detect("codex-desktop"),
+        cowork_os: detect("cowork-os"),
+        orkas: detect("orkas"),
+        hermes_desktop: detect("hermes-desktop"),
+    }
+    Inventory.new(version.clone(), os_name.clone(), arch.clone(), pkg_mgr.clone(), move cli, move desktop)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let parsed = try parse(args)
+    let cfg = match parsed {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            if e.show_usage {
+                std.sys.Stdio.eprintln(usage(AIUP_VERSION))
+            }
+            return 2
+        },
+    }
+    if cfg.help {
+        emit_stdout(usage(AIUP_VERSION))
+        return 0
+    }
+    if cfg.version {
+        emit_stdout("aiup $AIUP_VERSION\n")
+        return 0
+    }
+    let os_name = os_label()
+    let arch = arch_label()
+    let pkg_mgr = pkg_manager_label()
+    if cfg.mode == Mode.List {
+        let inv = build_inventory(AIUP_VERSION, os_name, arch, pkg_mgr)
+        emit_stdout(Inventory.to_json(inv))
+        return 0
+    }
+    if cfg.mode == Mode.SelfUpdate {
+        std.sys.Stdio.eprintln("the Blood port does not self-replace yet; reinstall with the installer or 'git pull' the repository")
+        return 3
+    }
+    let results = Vec.new<Result>()
+    for target in selected(cfg, targets()) {
+        match dry_run_skip(cfg, target) {
+            .Some(why) => {
+                let scope = scope_of(target)
+                results.push(Result.with_reason(
+                    Result.new(target.id.clone(), scope, Status.Skipped, "not checkable", "0.0s"),
+                    why.clone()))
+            },
+            .None => {
+                let timer = std.time.Timer.start()
+                results.push(dispatch(cfg, target, timer))
+            },
+        }
+    }
+    let counts = count(results.clone())
+    let summary = Summary {
+        version: AIUP_VERSION,
+        os: os_name.clone(),
+        arch: arch.clone(),
+        pkg_manager: pkg_mgr.clone(),
+        mode: mode_label(cfg),
+        counts,
+        results,
+    }
+    if cfg.json {
+        emit_stdout(std.json.encode_pretty(summary))
+        return 0
+    }
+    emit_stdout(render_dashboard(summary.clone()))
+    let skips = render_skip_reasons(summary.clone())
+    if !skips.is_empty() {
+        emit_stdout(skips)
+    }
+    let failures = render_failure_reasons(summary)
+    if !failures.is_empty() {
+        emit_stdout(failures)
+    }
+    0
+}
