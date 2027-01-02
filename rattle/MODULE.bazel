@@ -1,0 +1,11 @@
+"""Experimental AIup Rattle core.
+
+The Rattle repository is expected at ../rattle relative to the AIup repository
+root (../../rattle relative to this module). See README.md for the build setup.
+"""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../rattle",
+)

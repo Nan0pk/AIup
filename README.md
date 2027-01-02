@@ -36,6 +36,21 @@ aiup -l              # Inventory: what's installed, at which versions
 
 `uai` is an identical alias — type whichever is faster.
 
+### Experimental Rattle channel
+
+`aiup --rattle [args...]` fetches the Rattle experiment from a branch and runs
+its preview instead of the Bash engine. It defaults to
+`arena/f4c3dd01-aiup`; set `AIUP_RATTLE_REF` to test another branch. The
+preview currently supports help/version output and fails closed for operational
+modes because Rattle cannot start the processes needed for detection and
+updates. See [rattle/README.md](rattle/README.md) for toolchain setup and the
+`AIUP_RATTLE_BIN`, `AIUP_RATTLE_BAZEL`, and `AIUP_RATTLE_ROOT` options.
+
+```bash
+aiup --rattle --help
+aiup --rattle --version
+```
+
 ---
 
 ## 🛠️ Commands

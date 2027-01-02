@@ -75,6 +75,69 @@ reported_version="$("$AIUP" --version | awk '{print $3}')"
 source_version="$(sed -nE 's/^VERSION="([^"]+)"$/\1/p' "$AIUP")"
 assert_eq "CLI reports the current bumped version" "$source_version" "$reported_version"
 
+# Experimental Rattle channel: use local mocks so the test does not download
+# or execute a branch, and does not require a Rattle toolchain on CI.
+rattle_fixture="$(mktemp -d)"
+mkdir -p "$rattle_fixture/bin"
+cat >"$rattle_fixture/bin/curl" <<'MOCK_RATTLE_CURL'
+#!/bin/sh
+printf '%s\n' "$*" >> "$RATTLE_CURL_LOG"
+output=""
+previous=""
+for argument in "$@"; do
+  if [ "$previous" = "-o" ]; then output="$argument"; fi
+  previous="$argument"
+done
+[ -z "$output" ] || : > "$output"
+MOCK_RATTLE_CURL
+cat >"$rattle_fixture/bin/tar" <<'MOCK_RATTLE_TAR'
+#!/bin/sh
+destination=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-C" ]; then
+    destination="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+[ -n "$destination" ] || exit 2
+mkdir -p "$destination/repo-fixture/rattle"
+MOCK_RATTLE_TAR
+cat >"$rattle_fixture/preview" <<'MOCK_RATTLE_PREVIEW'
+#!/bin/sh
+printf '%s\n' "$@" > "$RATTLE_ARGS_LOG"
+printf 'cwd=%s\n' "$PWD"
+printf 'rattle-preview\n'
+MOCK_RATTLE_PREVIEW
+chmod +x "$rattle_fixture/bin/curl" "$rattle_fixture/bin/tar" "$rattle_fixture/preview"
+rattle_channel_rc=0
+rattle_channel_output="$(
+  RATTLE_CURL_LOG="$rattle_fixture/curl.log" RATTLE_ARGS_LOG="$rattle_fixture/args.log" \
+    AIUP_RATTLE_REF=fixture-branch AIUP_RATTLE_BIN="$rattle_fixture/preview" \
+    PATH="$rattle_fixture/bin:$PATH" "$AIUP" --rattle --version 'argument with spaces' 2>&1
+)" || rattle_channel_rc=$?
+rattle_args="$(cat "$rattle_fixture/args.log" 2>/dev/null || true)"
+rattle_fetch_log="$(cat "$rattle_fixture/curl.log" 2>/dev/null || true)"
+assert_eq "Rattle channel exits successfully with a preview" "0" "$rattle_channel_rc"
+assert_eq "Rattle channel forwards arguments verbatim" $'--version\nargument with spaces' "$rattle_args"
+assert_eq "Rattle channel fetches the selected branch" "1" \
+  "$(printf '%s\n' "$rattle_fetch_log" | grep -c 'refs/heads/fixture-branch' || true)"
+if [[ "$rattle_channel_output" == *"rattle-preview"* && "$rattle_channel_output" == *"/rattle"* ]]; then
+  echo "PASS: Rattle channel runs inside the fetched rattle directory"
+  ((PASS++)) || true
+else
+  echo "FAIL: Rattle channel did not run inside the fetched rattle directory" >&2
+  FAILURES+=("Rattle channel working directory")
+  ((FAIL++)) || true
+fi
+rm -rf "$rattle_fixture"
+
+rattle_missing_rc=0
+AIUP_RATTLE_BIN= AIUP_RATTLE_BAZEL=/definitely/missing AIUP_RATTLE_ROOT= \
+  "$AIUP" --rattle --help >/dev/null 2>&1 || rattle_missing_rc=$?
+assert_eq "Rattle channel reports a missing runner" "127" "$rattle_missing_rc"
+
 # 2. Missing arg guards (-o / -s)
 if "$AIUP" -o >/dev/null 2>&1; then
   echo "FAIL: -o without value should fail" >&2
