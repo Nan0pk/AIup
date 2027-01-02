@@ -10,7 +10,17 @@
 
 set -euo pipefail
 
-REPO_RAW_URL="https://raw.githubusercontent.com/Nan0pk/AIup/main"
+# The channel this install comes from. Defaults to main; set AIUP_INSTALL_REF
+# to install a branch/tag instead (e.g. the Blood test branch):
+#   AIUP_INSTALL_REF=arena/a174c329-aiup curl -fsSL .../arena/a174c329-aiup/install.sh | bash
+AIUP_REF="$(printf '%s' "${AIUP_INSTALL_REF:-main}" | tr -d '[:space:]')"
+if [[ ! "$AIUP_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+  if [[ "$AIUP_REF" != "main" ]]; then
+    echo "Warning: AIUP_INSTALL_REF '${AIUP_REF}' is not a valid ref; falling back to main." >&2
+    AIUP_REF="main"
+  fi
+fi
+REPO_RAW_URL="https://raw.githubusercontent.com/Nan0pk/AIup/${AIUP_REF}"
 INSTALL_DIR="${HOME}/.local/bin"
 BASH_COMP_DIR="${HOME}/.local/share/bash-completion/completions"
 ZSH_COMP_DIR="${HOME}/.local/share/zsh/site-functions"
@@ -49,7 +59,7 @@ install_asset() {
   fi
 }
 
-echo -e "\n${BOLD}${CYAN}⚡ Installing aiup (Universal AI Harness & Desktop Updater)...${RESET}"
+echo -e "\n${BOLD}${CYAN}⚡ Installing aiup (Universal AI Harness & Desktop Updater) from '${AIUP_REF}'...${RESET}"
 
 mkdir -p "$INSTALL_DIR"
 install_asset "bin/aiup" "${INSTALL_DIR}/aiup"
@@ -125,5 +135,6 @@ if [[ $IS_WINDOWS -eq 1 && -n "${USERPROFILE:-}" ]] && command -v cygpath &>/dev
   fi
 fi
 
-echo -e "${GREEN}✔ aiup installed to ${INSTALL_DIR}/aiup (alias: uai)${RESET}"
+printf '%s' "$AIUP_REF" > "${INSTALL_DIR}/.aiup-channel"
+echo -e "${GREEN}✔ aiup installed to ${INSTALL_DIR}/aiup (alias: uai; channel: ${AIUP_REF})${RESET}"
 echo -e "  Run ${BOLD}aiup -l${RESET} or ${BOLD}uai -l${RESET} to inspect your installed AI harnesses and desktop apps.\n"

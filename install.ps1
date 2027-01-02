@@ -9,7 +9,17 @@
 #>
 $ErrorActionPreference = 'Stop'
 
-$RepoRawUrl = 'https://raw.githubusercontent.com/Nan0pk/AIup/main'
+# The channel this install comes from. Defaults to main; set AIUP_INSTALL_REF
+# to install a branch/tag instead (e.g. the Blood test branch):
+#   $env:AIUP_INSTALL_REF = 'arena/a174c329-aiup'; irm .../install.ps1 | iex
+$AiupRef = "$($env:AIUP_INSTALL_REF)".Trim()
+if ($AiupRef -notmatch '^[A-Za-z0-9._/-]+$' -or $AiupRef -like '*..*') {
+  if ($AiupRef) {
+    Write-Warning "AIUP_INSTALL_REF '$AiupRef' is not a valid ref; falling back to main."
+  }
+  $AiupRef = 'main'
+}
+$RepoRawUrl = "https://raw.githubusercontent.com/Nan0pk/AIup/$AiupRef"
 $UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $InstallDir = Join-Path $UserHome '.local\bin'
 $CompDir = Join-Path $UserHome '.local\share\aiup\completions'
@@ -42,7 +52,7 @@ function Install-AiupAsset {
   }
 }
 
-Write-Host "`nInstalling aiup (Universal AI Harness & Desktop Updater)..." -ForegroundColor Cyan
+Write-Host "`nInstalling aiup (Universal AI Harness & Desktop Updater) from '$AiupRef'..." -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $CompDir -Force | Out-Null
@@ -100,5 +110,8 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Comma
   Write-Warning 'Python 3 was not detected on PATH. Some inventory and target update checks require Python 3.'
 }
 
-Write-Host "aiup installed to $InstallDir (commands: aiup, uai)" -ForegroundColor Green
+# Record the channel so self-update keeps tracking the ref this copy came
+# from (bin/aiup and bin/aiup.ps1 both read this marker).
+Set-Content -LiteralPath (Join-Path $InstallDir '.aiup-channel') -Value $AiupRef -NoNewline -Encoding utf8
+Write-Host "aiup installed to $InstallDir (commands: aiup, uai; channel: $AiupRef)" -ForegroundColor Green
 Write-Host "  Run 'aiup -l' or 'uai -l' to inspect your installed AI harnesses and desktop apps.`n"

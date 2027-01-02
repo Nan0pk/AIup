@@ -672,6 +672,7 @@ AIUP_PATH="$AIUP" AIUP_POWERSHELL="$powershell_fixture/powershell.exe" \
       if [[ "${1:-}" == "-v" && "${2:-}" == "curl" ]]; then return 1; fi
       builtin command "$@"
     }
+    eval "$(sed -n "/^aiup_channel_ref()/,/^}/p" "$AIUP_PATH")"
     eval "$(sed -n "/^find_powershell()/,/^}/p" "$AIUP_PATH")"
     eval "$(sed -n "/^download_aiup_update()/,/^}/p" "$AIUP_PATH")"
     download_aiup_update "$AIUP_PS_OUT"
@@ -703,12 +704,60 @@ assert_eq "inventory preserves JSON after preflight failure" "$preflight_current
 assert_eq "inventory exposes the preflight diagnostic" "1" "$preflight_fail_diagnostic"
 rm -rf "$preflight_root"
 
+# 10c. The .aiup-channel marker written by the installers steers the
+# self-update download to the ref this copy was installed from.
+channel_root="$(mktemp -d)"
+channel_root="$(cd "$channel_root" && pwd -P)"
+channel_home="$channel_root/home"
+channel_mock="$channel_root/mock"
+mkdir -p "$channel_home/.local/bin" "$channel_mock"
+cp "$AIUP" "$channel_home/.local/bin/aiup"
+chmod +x "$channel_home/.local/bin/aiup"
+head -n 1 "$AIUP" >"$channel_root/channel-fixture"
+printf '%s\n' '# channel fixture' >>"$channel_root/channel-fixture"
+tail -n +2 "$AIUP" >>"$channel_root/channel-fixture"
+cat >"$channel_mock/curl" <<'MOCK'
+#!/bin/sh
+printf '%s\n' "$*" >> "$AIUP_CHANNEL_LOG"
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; out="${1:-}"; fi
+  shift
+done
+[ -n "$out" ] || exit 2
+cp "$AIUP_CHANNEL_FIXTURE" "$out"
+MOCK
+chmod +x "$channel_mock/curl"
+assert_channel_url() {
+  local name="$1" expected_ref="$2" marker_content="$3"
+  local log="$channel_root/channel.log"
+  if [[ -z "$marker_content" ]]; then
+    rm -f "$channel_home/.local/bin/.aiup-channel"
+  else
+    printf '%s' "$marker_content" >"$channel_home/.local/bin/.aiup-channel"
+  fi
+  : >"$log"
+  HOME="$channel_home" PATH="$channel_mock:$PATH" \
+    AIUP_CHANNEL_LOG="$log" AIUP_CHANNEL_FIXTURE="$channel_root/channel-fixture" \
+    "$channel_home/.local/bin/aiup" --self-update --json >/dev/null 2>&1 || true
+  assert_eq "$name" "1" "$(grep -c "AIup/${expected_ref}/bin/aiup" "$log" || true)"
+}
+assert_channel_url "channel marker steers self-update to the installed ref" "arena/a174c329-aiup" "arena/a174c329-aiup"
+assert_channel_url "missing channel marker falls back to main" "main" ""
+assert_channel_url "invalid channel marker falls back to main" "main" "not a ref; rm -rf /"
+rm -rf "$channel_root"
+
 # 11. Sandbox idempotency check for install.sh (Bash + Zsh + Windows shims when on Windows)
 tmp_home="$(mktemp -d)"
 HOME="$tmp_home" PATH="/usr/bin:/bin" SHELL="/bin/zsh" "${ROOT_DIR}/install.sh" >/dev/null
 HOME="$tmp_home" PATH="/usr/bin:/bin" SHELL="/bin/zsh" "${ROOT_DIR}/install.sh" >/dev/null
 rc_lines="$(grep -c "Added by aiup installer" "${tmp_home}/.zshrc" || echo 0)"
 assert_eq "install.sh PATH line appended once across re-runs" "1" "$rc_lines"
+assert_eq "install.sh writes the default main channel marker" "main" "$(cat "${tmp_home}/.local/bin/.aiup-channel" 2>/dev/null || true)"
+ref_home="$(mktemp -d)"
+AIUP_INSTALL_REF='arena/a174c329-aiup' HOME="$ref_home" PATH="/usr/bin:/bin" SHELL="/bin/zsh" "${ROOT_DIR}/install.sh" >/dev/null
+assert_eq "install.sh honors AIUP_INSTALL_REF for the channel marker" "arena/a174c329-aiup" "$(cat "$ref_home/.local/bin/.aiup-channel" 2>/dev/null || true)"
+rm -rf "$ref_home"
 if [[ -f "${tmp_home}/.local/bin/aiup" && -f "${tmp_home}/.local/share/bash-completion/completions/aiup" && -f "${tmp_home}/.local/share/zsh/site-functions/_aiup" ]]; then
   if [[ $IS_WINDOWS -eq 1 ]]; then
     if [[ -f "${tmp_home}/.local/bin/aiup.cmd" && -f "${tmp_home}/.local/bin/aiup.ps1" && -f "${tmp_home}/.local/bin/uai" ]]; then
