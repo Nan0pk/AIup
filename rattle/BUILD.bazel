@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "aiup_core",
+    crate_edition = "2021",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "aiup_core_test",
+    size = "small",
+    crate = ":aiup_core",
+)
+
+rattle_binary(
+    name = "aiup",
+    crate_edition = "2021",
+    deps = [
+        ":aiup_core",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,2 @@
+# Rattle's rules come from the local module override in MODULE.bazel.
+# Keep Bazel outputs out of the AIup repository; see .gitignore.
